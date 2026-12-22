@@ -46,13 +46,37 @@ export const GithubAccountsSchema = z.object({
   repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
   cli: z.string().trim().default(''),
 })
+/** Configuration fields of the GitLab Source that setup reads (self-hosted instances are addressed by baseUrl). */
+export const GitlabAccountsSchema = z.object({
+  baseUrl: z.string().trim().default(''),
+  project: z.string().trim().default(''),
+  cli: z.string().trim().default(''),
+  email: z.string().trim().default(''),
+  caCert: z.string().trim().default(''),
+})
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
-export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
+export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape),
+  gitlab: Object.keys(GitlabAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
 
+export interface GitlabAccount {
+  baseUrl: string
+  host: string
+  project: string
+  projectId: number
+  webUrl: string
+  cli: string
+  login: string
+  email: string
+  noreply: string
+  caCert?: string
+}
 export interface Deployment extends Machine {
+  /** The git host this deployment acts on; GitHub when omitted for backwards compatibility. */
+  provider?: 'github' | 'gitlab'
   repository: string
   github: { cli: string; login: string; noreply: string }
+  gitlab?: GitlabAccount
   feishu?: FeishuBot
 }
 export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
@@ -102,7 +126,55 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
   const repository = access.name
   if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` }, provider: 'github' as const }
+}
+
+const GitlabUser = z.object({ id: z.number().int().positive(), username: z.string().regex(/^[A-Za-z0-9_.-]+$/), email: z.string().nullish() })
+const GitlabAccess = z.object({ access_level: z.number().int() }).nullish()
+const GitlabProject = z.object({
+  id: z.number().int().positive(), path_with_namespace: z.string().regex(/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/),
+  web_url: z.string().url(), path: z.string().optional(),
+  permissions: z.object({ project_access: GitlabAccess, group_access: GitlabAccess }).nullish(),
+})
+/**
+ * Verify the agent's GitLab CLI (usually a glab wrapper signed in to a dedicated bot account) and push access to the
+ * configured self-hosted project. All runtime API calls go through the wrapper and are restricted to this project.
+ */
+export async function resolveGitlabDeployment(machine: Machine, gitlab: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
+  const { stateDir } = machine
+  const accounts = GitlabAccountsSchema.parse(gitlab ?? {})
+  if (!accounts.baseUrl) throw new SetupError('gitlabUrlUnset')
+  let url: URL
+  try { url = new URL(accounts.baseUrl) } catch { throw new SetupError('gitlabUrlInvalid', { url: accounts.baseUrl }) }
+  if (!['http:', 'https:'].includes(url.protocol) || url.search || url.hash || (url.pathname && url.pathname !== '/' && url.pathname !== '')) {
+    throw new SetupError('gitlabUrlInvalid', { url: accounts.baseUrl })
+  }
+  const baseUrl = `${url.protocol}//${url.host}`
+  const host = url.host
+  const project = accounts.project
+  if (!project) throw new SetupError('gitlabProjectUnset')
+  if (!/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(project)) throw new SetupError('gitlabProjectInvalid', { repository: project })
+  if (!accounts.cli) throw new SetupError('gitlabCliUnset')
+  let cli: string
+  try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('gitlabCliMissing', { output: reason(error) }) }
+  if (accounts.caCert && !accounts.caCert.startsWith('/')) throw new SetupError('gitlabCaCertInvalid', { file: accounts.caCert })
+  // GITLAB_HOST accepts host:port (the --hostname flag rejects ports), so self-hosted instances on a custom port work.
+  const api = (endpoint: string): Promise<string> => probe(['env', `GITLAB_HOST=${host}`, cli, 'api', endpoint])
+  const text = await api('user').catch((error: unknown) => { throw new SetupError('gitlabCliSignedOut', { output: reason(error) }) })
+  const user = parsed(GitlabUser, text)
+  if (!user) throw new SetupError('gitlabCliNoAccount')
+  const accessText = await api(`projects/${encodeURIComponent(project)}`).catch((error: unknown) => {
+    throw new SetupError('gitlabProjectUnreadable', { account: user.username, repository: project, output: reason(error) })
+  })
+  const details = parsed(GitlabProject, accessText)
+  if (!details) throw new SetupError('gitlabProjectUnreported', { repository: project })
+  const level = Math.max(details.permissions?.project_access?.access_level ?? 0, details.permissions?.group_access?.access_level ?? 0)
+  if (level < 30) throw new SetupError('gitlabProjectReadOnly', { account: user.username, repository: details.path_with_namespace })
+  const email = accounts.email || user.email || `${user.username}@users.noreply.${host}`
+  return { ...machine, provider: 'gitlab', repository: details.path_with_namespace,
+    github: { cli, login: user.username, noreply: email },
+    gitlab: { baseUrl, host, project: details.path_with_namespace, projectId: details.id, webUrl: details.web_url, cli, login: user.username,
+      email, noreply: email, ...accounts.caCert ? { caCert: accounts.caCert } : {} } }
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })

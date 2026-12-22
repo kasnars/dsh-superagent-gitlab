@@ -55,4 +55,6 @@ export const KV = {
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
+  /** GitLab Source: last project-wide poll cursor and per-Thread note read cursors. */
+  gitlab: { since: record<string>('gitlab-since'), thread: family<string, [thread: string]>('gitlab-thread:') },
 }

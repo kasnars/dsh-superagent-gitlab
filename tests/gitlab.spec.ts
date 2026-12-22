@@ -1,0 +1,221 @@
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Engine, key, type Assessor, type Executor, type Trigger } from '../src/core/index.ts'
+import { testDeployment, testMachine } from './fixtures/deployment.ts'
+import type { Deployment, Probe } from '../src/deployment.ts'
+import { resolveGitlabDeployment } from '../src/deployment.ts'
+import { SourceRegistry } from '../src/sources/registry.ts'
+import { HealthBoard } from '../src/infra/health.ts'
+import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
+import { Store } from '../src/app/store.ts'
+import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
+import { Commands } from '../src/infra/commands.ts'
+import { KV } from '../src/kv.ts'
+import { gitlabKind, pollRound } from '../src/sources/gitlab.ts'
+import { SOURCE, gitlabChannel, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, noteUrl } from '../src/sources/gitlab-trigger.ts'
+import { sendGitlab, gitlabLink } from '../src/sources/gitlab-channel.ts'
+import { readGitlabConversation } from '../src/sources/gitlab-read.ts'
+import { readGitlabMr } from '../src/sources/gitlab-pull.ts'
+import { gitCredentialScope, workerBin, workerGitConfig, writeEnvironment } from '../src/infra/environment.ts'
+import { CliError } from '../src/infra/commands.ts'
+import { SetupError } from '../src/setup.ts'
+
+const gitlabDeployment = (overrides: Partial<Deployment> = {}): Deployment => testDeployment({
+  provider: 'gitlab', repository: 'acme/widgets',
+  github: { cli: '/opt/glab-bot', login: 'agent-bot', noreply: 'bot@acme.test' },
+  gitlab: { baseUrl: 'https://gitlab.acme.test', host: 'gitlab.acme.test', project: 'acme/widgets', projectId: 42,
+    webUrl: 'https://gitlab.acme.test/acme/widgets', cli: '/opt/glab-bot', login: 'agent-bot', email: 'bot@acme.test', noreply: 'bot@acme.test' },
+  feishu: undefined, ...overrides,
+})
+const issue = (iid = 101, overrides: Record<string, unknown> = {}) => ({
+  id: iid, iid, title: 'Fix layout', description: 'Please fix it, cc @agent-bot', state: 'opened',
+  created_at: '2020-01-02T00:00:00Z', updated_at: '2020-01-02T00:05:00Z',
+  web_url: `https://gitlab.acme.test/acme/widgets/-/issues/${iid}`, author: { id: 9, username: 'alice', name: 'Alice' }, ...overrides,
+})
+const note = (id = 55, overrides: Record<string, unknown> = {}) => ({
+  id, body: '@agent-bot please check', author: { id: 10, username: 'bob', name: 'Bob' },
+  created_at: '2020-01-02T00:10:00Z', updated_at: '2020-01-02T00:10:00Z', system: false, ...overrides,
+})
+
+function host(overrides: Partial<SourceContextDeps> = {}) {
+  const store = new Store(join(mkdtempSync(join(tmpdir(), 'gitlab-source-')), 'db.sqlite'))
+  store.saveSettings(SettingsSchema.parse({ eval: { mode: 'auto' }, policy: { sources: { gitlab: { allowed: [{ id: 'alice' }] } } },
+    sources: { gitlab: { enabled: true, config: { baseUrl: 'https://gitlab.acme.test', project: 'acme/widgets', cli: '/opt/glab-bot',
+      observeIssues: true, observeComments: true } } } }))
+  const board = new HealthBoard()
+  const sources = new SourceRegistry(() => store.settings(), board)
+  sources.register(gitlabKind)
+  const deployment = gitlabDeployment()
+  const assessor: Assessor = { request: vi.fn(async () => {}) }
+  const executor: Executor = { start: vi.fn(async () => {}), deliver: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
+  const outbox = { send: () => {}, status: () => undefined, withdraw: () => {} }
+  const engine = new Engine({ repo: store, scope: sources, policy: () => settingsPolicy(store.settings(), sources), assessor, executor, outbox })
+  const commands = new Commands(() => deployment, {}, new AbortController().signal)
+  const receive = vi.fn(async (trigger: Trigger) => { const result = engine.receive(trigger); engine.evaluateDue(); return result })
+  const parts: SourceContextDeps = { store, engine, outbox: { send: message => { store.receipts.add(message) } }, commands, sources, deployment,
+    ready: Promise.resolve(), configured: () => true, receive, ...overrides }
+  const ctx = sourceContextOf(parts, gitlabKind)
+  return { ...parts, ...ctx, store, engine, commands, receive, health: board.all, ctx }
+}
+
+describe('gitlab trigger mapping', () => {
+  it('maps issues, merge requests and notes, dropping empty and self-authored notes', () => {
+    const item = issue()
+    const trigger = gitlabItemTrigger(item as never, 'issue', 'agent-bot')
+    expect(trigger).toMatchObject({ id: key('gitlab-issue', '101'), source: SOURCE,
+      threads: [{ source: SOURCE, id: 'issue:101' }], actor: { source: SOURCE, id: 'alice' }, human: true, addressed: 'mention',
+      channel: { source: SOURCE, thread: 'gitlab:issue:101', address: { kind: 'issue', number: '101', url: item.web_url } },
+      meta: { number: 101, isPr: false, kind: 'issue' } })
+    const mr = gitlabItemTrigger({ ...item, iid: 7, web_url: 'https://gitlab.acme.test/acme/widgets/-/merge_requests/7' } as never, 'mr', 'agent-bot')
+    expect(mr).toMatchObject({ id: key('gitlab-mr', '7'), meta: { number: 7, isPr: true, kind: 'mr' },
+      channel: { thread: 'gitlab:mr:7', address: { kind: 'mr', number: '7' } } })
+    const comment = gitlabNoteTrigger(note() as never, item as never, 'issue', 'agent-bot')
+    expect(comment).toMatchObject({ id: key('gitlab-note', 'issue', '101', '55', '2020-01-02T00:10:00Z'),
+      threads: [{ source: SOURCE, id: 'issue:101' }], actor: { source: SOURCE, id: 'bob' }, addressed: 'mention',
+      channel: { address: { kind: 'issue', number: '101', url: noteUrl(item as never, 55) } }, url: noteUrl(item as never, 55) })
+    expect(gitlabNoteTrigger(note(56, { body: '   ' }) as never, item as never, 'issue', 'agent-bot')).toBeUndefined()
+    expect(gitlabNoteTrigger(note(57, { system: true, body: 'changed label' }) as never, item as never, 'issue', 'agent-bot')?.text).toBe('changed label')
+    expect(gitlabChannel('mr', 7, 'url')).toEqual({ source: SOURCE, thread: 'gitlab:mr:7', address: { kind: 'mr', number: '7', url: 'url' } })
+    expect(gitlabThreadKey('issue', 5)).toBe('gitlab:issue:5')
+  })
+})
+
+describe('gitlab deployment selection', () => {
+  let dir: string
+  const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'gitlab-deploy-')); mkdirSync(join(dir, 'bin')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+  it('resolves the bot identity and project through glab and derives the commit email', async () => {
+    const cli = program(join(dir, 'bin', 'glab'), 'exit 0')
+    const probe: Probe = async argv => {
+      expect(argv.slice(0, 4)).toEqual(['env', 'GITLAB_HOST=gitlab.acme.test', cli, 'api'])
+      const endpoint = argv.at(-1)!
+      if (endpoint === 'user') return '{"id":7,"username":"agent-bot","email":"bot@acme.test"}'
+      if (endpoint === 'projects/acme%2Fwidgets') return JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
+        web_url: 'https://gitlab.acme.test/acme/widgets', permissions: { project_access: { access_level: 30 }, group_access: null } })
+      throw new Error('unexpected endpoint ' + endpoint)
+    }
+    const deployment = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'https://gitlab.acme.test/', project: 'acme/widgets', cli }, probe, join(dir, 'bin'))
+    expect(deployment).toMatchObject({ provider: 'gitlab', repository: 'acme/widgets', github: { cli, login: 'agent-bot', noreply: 'bot@acme.test' },
+      gitlab: { baseUrl: 'https://gitlab.acme.test', host: 'gitlab.acme.test', projectId: 42, login: 'agent-bot', email: 'bot@acme.test' } })
+    const custom = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'http://10.0.0.10:90', project: 'acme/widgets', cli, email: 'commits@acme.test' },
+      async argv => argv.at(-1) === 'user' ? '{"id":7,"username":"agent-bot"}' : JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
+        web_url: 'http://10.0.0.10:90/acme/widgets', permissions: { project_access: { access_level: 40 }, group_access: null } }), join(dir, 'bin'))
+    expect(custom.gitlab).toMatchObject({ baseUrl: 'http://10.0.0.10:90', host: '10.0.0.10:90', email: 'commits@acme.test' })
+  })
+  it('names missing setup fields and refuses invalid URLs or read-only projects', async () => {
+    const cli = program(join(dir, 'bin', 'glab'), 'exit 0')
+    const fail = (code: string, gitlab: Record<string, unknown>, probe: Probe = async () => '{}') =>
+      expect(resolveGitlabDeployment(testMachine({ stateDir: dir }), gitlab, probe, join(dir, 'bin'))).rejects.toEqual(expect.objectContaining({ place: 'gitlab', code }))
+    await fail('gitlabUrlUnset', { project: 'acme/widgets', cli })
+    await fail('gitlabUrlInvalid', { baseUrl: 'gitlab.acme.test/foo', project: 'acme/widgets', cli })
+    await fail('gitlabUrlInvalid', { baseUrl: 'https://gitlab.acme.test/sub', project: 'acme/widgets', cli })
+    await fail('gitlabProjectUnset', { baseUrl: 'https://gitlab.acme.test', cli })
+    await fail('gitlabProjectInvalid', { baseUrl: 'https://gitlab.acme.test', project: 'widgets', cli })
+    await fail('gitlabCliUnset', { baseUrl: 'https://gitlab.acme.test', project: 'acme/widgets' })
+    await fail('gitlabCliMissing', { baseUrl: 'https://gitlab.acme.test', project: 'acme/widgets', cli: join(dir, 'missing') })
+    const routes = (access: number, user = '{"id":7,"username":"agent-bot"}') => (async (argv: string[]) => {
+      const endpoint = argv.at(-1)!
+      if (endpoint === 'user') return user
+      return JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets', web_url: 'https://gitlab.acme.test/acme/widgets',
+        permissions: { project_access: { access_level: access }, group_access: null } })
+    }) as Probe
+    await fail('gitlabCliSignedOut', { baseUrl: 'https://gitlab.acme.test', project: 'acme/widgets', cli }, async () => { throw new Error('not signed in') })
+    await fail('gitlabCliNoAccount', { baseUrl: 'https://gitlab.acme.test', project: 'acme/widgets', cli }, async argv => argv.at(-1) === 'user' ? '{}' : '{}')
+    await fail('gitlabProjectReadOnly', { baseUrl: 'https://gitlab.acme.test', project: 'acme/widgets', cli }, routes(20))
+    await fail('gitlabCaCertInvalid', { baseUrl: 'https://gitlab.acme.test', project: 'acme/widgets', cli, caCert: 'relative.pem' })
+  })
+})
+
+describe('gitlab polling and replies', () => {
+  afterEach(() => { vi.restoreAllMocks() })
+  it('polls issues, merge requests and notes since the cursor once with stable trigger ids', async () => {
+    const h = host()
+    h.state.set(KV.gitlab.since, '2020-01-01T00:00:00Z')
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    vi.spyOn(h.commands, 'glabRaw').mockImplementation(async (path) => {
+      if (path.startsWith('issues?')) return JSON.stringify([issue()])
+      if (path.startsWith('merge_requests?')) return JSON.stringify([{ ...issue(8), web_url: 'https://gitlab.acme.test/acme/widgets/-/merge_requests/8', source_branch: 'fix', target_branch: 'main' }])
+      if (path.startsWith('issues/101/notes?')) return JSON.stringify([note(), note(56, { system: true, body: 'label' }), note(57, { author: { id: 7, username: 'agent-bot' }, body: 'mine' })])
+      if (path.startsWith('merge_requests/8/notes?')) return JSON.stringify([])
+      return '[]'
+    })
+    await pollRound(h, new AbortController().signal)
+    const received = h.receive.mock.calls.map(([trigger]) => trigger)
+    expect(received.map(trigger => trigger.id)).toEqual([
+      key('gitlab-issue', '101'), key('gitlab-note', 'issue', '101', '55', '2020-01-02T00:10:00Z'),
+      key('gitlab-mr', '8'),
+    ])
+    expect(received[0]).toMatchObject({ text: expect.stringContaining('Fix layout'), addressed: 'mention' })
+    expect(received[1]).toMatchObject({ threads: [{ source: SOURCE, id: 'issue:101' }], addressed: 'mention', actor: { id: 'bob' } })
+    expect(received[2]).toMatchObject({ meta: { isPr: true, number: 8 } })
+    expect(h.health.gitlab).toMatchObject({ state: 'ready' })
+    expect(h.state.get(KV.gitlab.since)).toBeDefined()
+    expect(h.store.threads.get('gitlab:issue:101')?.meta).toMatchObject({ title: 'Fix layout', number: 101, isPr: false })
+    // A second poll with the advanced cursor receives nothing new.
+    h.receive.mockClear()
+    await pollRound(h, new AbortController().signal)
+    expect(h.receive).not.toHaveBeenCalled()
+  })
+  it('reads a thread conversation page as context with the description first', async () => {
+    const commands = new Commands(() => gitlabDeployment(), {}, new AbortController().signal)
+    vi.spyOn(commands, 'glabApi').mockImplementation((async (schema: unknown, path: string) => {
+      const value = path.startsWith('issues/101/notes') ? [note()] : issue()
+      return (schema as { parse(value: unknown): unknown }).parse(value)
+    }) as never)
+    const body = await readGitlabConversation(commands, 'issue', 101, 1)
+    expect(body.messages.map(message => message.from)).toEqual(['alice', 'bob'])
+    expect(body.messages[0]).toMatchObject({ id: 'https://gitlab.acme.test/acme/widgets/-/issues/101', text: expect.stringContaining('Fix layout') })
+    expect(body.messages[1]).toMatchObject({ id: 'https://gitlab.acme.test/acme/widgets/-/issues/101#note_55', from: 'bob' })
+  })
+  it('reads a Merge Request for the worker report path', async () => {
+    const h = host()
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    vi.spyOn(h.commands, 'glabApi').mockResolvedValue({ iid: 8, title: 'Fix layout', state: 'opened',
+      web_url: 'https://gitlab.acme.test/acme/widgets/-/merge_requests/8', author: { id: 7, username: 'agent-bot' },
+      source_branch: 'agent/fix-layout', target_branch: 'main' } as never)
+    const mr = await readGitlabMr(h, 8)
+    expect(mr).toMatchObject({ number: 8, state: 'opened', source_branch: 'agent/fix-layout', author: { username: 'agent-bot' } })
+  })
+  it('posts a note once with an idempotency marker and drops permanently gone notes', async () => {
+    const h = host()
+    const commandSpy = vi.spyOn(h.commands, 'glabPages').mockResolvedValue([])
+    const apiSpy = vi.spyOn(h.commands, 'glabApi').mockResolvedValue({} as never)
+    const message = { id: 'reply-1', channel: gitlabChannel('issue', 101, 'https://gitlab.acme.test/acme/widgets/-/issues/101'), text: 'Fixed', kind: 'reply' as const }
+    expect(await sendGitlab(h, message)).toBe('sent')
+    expect(commandSpy).toHaveBeenCalledWith(expect.anything(), 'issues/101/notes')
+    expect(apiSpy).toHaveBeenCalledWith(expect.anything(), 'issues/101/notes', '--method', 'POST', '--raw-field', 'body=Fixed\n\n<!-- dsh-superagent:reply-1 -->')
+    commandSpy.mockResolvedValue([{ id: 1, author: { username: 'agent-bot' }, body: 'Fixed\n\n<!-- dsh-superagent:reply-1 -->' }])
+    apiSpy.mockClear()
+    expect(await sendGitlab(h, message)).toBe('sent')
+    expect(apiSpy).not.toHaveBeenCalled()
+    apiSpy.mockRejectedValue(new CliError('Noteable not found', 410))
+    commandSpy.mockResolvedValue([])
+    expect(await sendGitlab(h, message)).toBe('gone')
+    expect(gitlabLink({ kind: 'mr', number: '7', url: 'u' }, {})).toEqual({ url: 'u', label: { zh: 'GitLab MR !7', en: 'GitLab MR !7' } })
+  })
+})
+
+describe('gitlab worker environment', () => {
+  it('injects a glab shim and git credentials for the configured host while keeping the GitHub layout unchanged', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gitlab-env-'))
+    try {
+      const wrapper = join(dir, 'glab-bot')
+      writeFileSync(wrapper, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      const deployment = gitlabDeployment({ stateDir: dir, gitlab: { ...gitlabDeployment().gitlab!, cli: wrapper } })
+      await writeEnvironment(deployment, [])
+      expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'glab', 'lark-cli'])
+      expect(readFileSync(join(workerBin(dir), 'glab'), 'utf8')).toContain(`exec '${wrapper}'`)
+      expect(readFileSync(join(workerBin(dir), 'gh'), 'utf8')).toContain('gh is unavailable in this GitLab installation')
+      const config = readFileSync(workerGitConfig(dir), 'utf8')
+      expect(config).toContain('[credential "https://gitlab.acme.test"]')
+      expect(config).toContain(`helper = "!'${wrapper}' auth git-credential"`)
+      expect(config).toContain('[url "https://gitlab.acme.test/"]')
+      expect(config).toContain('insteadOf = git@gitlab.acme.test:')
+      expect(gitCredentialScope(deployment)).toBe('https://gitlab.acme.test')
+      expect(gitCredentialScope(testDeployment())).toBe('https://github.com')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+})

@@ -65,10 +65,10 @@ export class Commands {
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
   withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
-  async run(program: string, args: string[], cwd?: string): Promise<string> {
+  async run(program: string, args: string[], cwd?: string, override?: Record<string, string | undefined>): Promise<string> {
     try {
       const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+        env: { ...process.env, ...this.environment, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1', ...override } })
       return stdout
     } catch (error) { throw commandError(error, program) }
   }
@@ -90,6 +90,34 @@ export class Commands {
   async pages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
     const pages = z.array(z.array(z.unknown())).parse(await this.gh(['api', this.path(path), '--paginate', '--slurp']))
     return validItems(item, pages.flat(), tally)
+  }
+/** Fetches all visible pages of a GitLab API list (up to 50 pages) inside the configured project, skipping invalid items. */
+  async glabPages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
+    const all: unknown[] = []
+    const separator = path.includes('?') ? '&' : '?'
+    for (let page = 1; page <= 50; page++) {
+      const raw = await this.glabRaw(`${path}${separator}per_page=100&page=${page}`)
+      const listed = z.array(z.unknown()).parse(JSON.parse(raw))
+      all.push(...listed)
+      if (listed.length < 100) break
+    }
+    return validItems(item, all, tally)
+  }
+  /** Calls the configured GitLab project's API through the agent's glab wrapper, validating JSON against `schema`. */
+  async glabApi<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
+  async glabApi(path: string, ...flags: string[]): Promise<string>
+  async glabApi<T>(schema: z.ZodType<T> | string, path: string, ...flags: string[]): Promise<T | string> {
+    if (typeof schema === 'string') return this.glabRaw(schema, ...flags)
+    return schema.parse(JSON.parse(await this.glabRaw(path, ...flags)))
+  }
+  /** Raw GitLab API response for a path inside the configured project; never accepts absolute paths or path traversal. */
+  async glabRaw(path: string, ...flags: string[]): Promise<string> {
+    const target = this.deployment.gitlab
+    if (!target) throw new Error('The deployment has no GitLab account')
+    if (/^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)) throw new Error('GitLab calls are restricted to the configured project')
+    const endpoint = `projects/${target.projectId}${path ? `/${path}` : ''}`
+    // GITLAB_HOST accepts host:port (the --hostname flag rejects ports), so self-hosted instances on a custom port work.
+    return this.run(target.cli, ['api', endpoint, ...flags], undefined, { GITLAB_HOST: target.host })
   }
   private path(path: string): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)

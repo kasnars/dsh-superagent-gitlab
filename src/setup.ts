@@ -1,10 +1,10 @@
 /** Structured startup and configuration errors with the settings location where the operator can fix them. */
 import { fill } from './infra/text.ts'
 
-export type SetupPlace = 'deployment' | 'github' | 'feishu'
+export type SetupPlace = 'deployment' | 'github' | 'gitlab' | 'feishu'
 export const SETUP_PROBLEMS = {
   foreignFile: ['deployment', '{file} was not written by dsh-superagent; move it, or choose another state directory.'],
-  gitTooOld: ['deployment', 'git does not read the github.com credential configuration dsh-superagent writes; dsh-superagent needs git 2.32 or later.'],
+  gitTooOld: ['deployment', 'git does not read the credential configuration dsh-superagent writes; dsh-superagent needs git 2.32 or later.'],
   environmentFailed: ['deployment', 'Preparing the agent environment failed.'],
   repositoryUnset: ['github', 'The GitHub Source names no repository.'],
   agentCliUnset: ['github', 'The agent GitHub CLI is not set.'],
@@ -14,6 +14,18 @@ export const SETUP_PROBLEMS = {
   repositoryUnreadable: ['github', '@{account} cannot read {repository}.'],
   repositoryUnreported: ['github', 'The agent GitHub CLI did not return {repository}.'],
   repositoryReadOnly: ['github', '@{account} cannot push to {repository}.'],
+  gitlabUrlUnset: ['gitlab', 'The GitLab Source names no base URL.'],
+  gitlabUrlInvalid: ['gitlab', '{url} is not a base URL (expected http(s)://host[:port] without a path).'],
+  gitlabProjectUnset: ['gitlab', 'The GitLab Source names no project.'],
+  gitlabProjectInvalid: ['gitlab', '{repository} is not a GitLab project path (expected group/project or group/subgroup/project).'],
+  gitlabCliUnset: ['gitlab', 'The agent GitLab CLI is not set.'],
+  gitlabCliMissing: ['gitlab', 'The agent GitLab CLI was not found.'],
+  gitlabCliSignedOut: ['gitlab', 'The agent GitLab CLI cannot read its account.'],
+  gitlabCliNoAccount: ['gitlab', 'The agent GitLab CLI did not report a GitLab account.'],
+  gitlabProjectUnreadable: ['gitlab', '@{account} cannot read {repository}.'],
+  gitlabProjectUnreported: ['gitlab', 'The agent GitLab CLI did not return {repository}.'],
+  gitlabProjectReadOnly: ['gitlab', '@{account} cannot push to {repository}.'],
+  gitlabCaCertInvalid: ['gitlab', '{file} must be an absolute path to a CA certificate file.'],
   feishuCliFailed: ['feishu', 'The bot lark-cli does not work.'],
   feishuNoApp: ['feishu', 'auth status of the bot lark-cli did not report the app.'],
   feishuBotNotReady: ['feishu', 'The bot identity of app {app} is {status}; configure the app secret with lark-cli.'],
