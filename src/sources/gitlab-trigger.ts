@@ -28,11 +28,17 @@ export const GitlabNoteSchema = z.looseObject({
   position: z.looseObject({ new_path: z.string().nullish(), old_path: z.string().nullish(), new_line: z.number().nullish(), old_line: z.number().nullish() }).nullish(),
 })
 export type GitlabNote = z.infer<typeof GitlabNoteSchema>
+/** A Merge Request discussion: `individual_note` marks a standalone comment; other discussions collect diff-note replies. */
+export const GitlabDiscussionSchema = z.looseObject({
+  id: z.string(), individual_note: z.boolean().optional(), notes: z.array(GitlabNoteSchema),
+})
+export type GitlabDiscussion = z.infer<typeof GitlabDiscussionSchema>
 
 export const threadId = (kind: GitlabItemKind, iid: number): string => `${kind}:${iid}`
 export const gitlabThreadKey = (kind: GitlabItemKind, iid: number): string => `${SOURCE}:${threadId(kind, iid)}`
-export const gitlabChannel = (kind: GitlabItemKind, iid: number, url?: string): ChannelRef =>
-  ({ source: SOURCE, thread: gitlabThreadKey(kind, iid), address: { kind, number: String(iid), ...(url ? { url } : {}) } })
+export const gitlabChannel = (kind: GitlabItemKind, iid: number, url?: string, discussionId?: string): ChannelRef =>
+  ({ source: SOURCE, thread: gitlabThreadKey(kind, iid), address: { kind, number: String(iid), ...(url ? { url } : {}),
+    ...(kind === 'mr' && discussionId ? { discussionId } : {}) } })
 export const noteUrl = (item: Pick<GitlabItem, 'web_url'>, noteId: number): string => `${item.web_url}#note_${noteId}`
 
 export const mentions = (text: string, username: string): boolean =>
@@ -56,19 +62,66 @@ export function gitlabItemTrigger(item: GitlabItem, kind: GitlabItemKind, agent:
   }
 }
 
-/** Builds the trigger for one non-system note; empty notes produce no trigger. */
-export function gitlabNoteTrigger(note: GitlabNote, item: GitlabItem, kind: GitlabItemKind, agent: string): Trigger | undefined {
+/** Builds the trigger for one non-system note; empty notes produce no trigger. `discussion` marks diff-thread replies. */
+export function gitlabNoteTrigger(note: GitlabNote, item: GitlabItem, kind: GitlabItemKind, agent: string,
+  discussion?: { id: string; inline?: boolean; rootId?: number }): Trigger | undefined {
   const body = note.body ?? ''
   if (!body.trim()) return undefined
   const place = note.position ? `${note.position.new_path ?? note.position.old_path ?? ''}:${note.position.new_line ?? note.position.old_line ?? ''}` : ''
   const text = [place, body].filter(Boolean).join('\n\n')
   const at = note.updated_at ?? note.created_at
+  const inline = kind === 'mr' && discussion?.inline === true
   return {
     id: key('gitlab-note', kind, String(item.iid), String(note.id), note.updated_at ?? ''), source: SOURCE,
     threads: [{ source: SOURCE, id: threadId(kind, item.iid) }], ...authorOf(note.author, agent), at, text,
     ...(mentions(body, agent) ? { addressed: 'mention' as const } : {}),
-    channel: gitlabChannel(kind, item.iid, noteUrl(item, note.id)), url: noteUrl(item, note.id),
+    channel: gitlabChannel(kind, item.iid, noteUrl(item, note.id), inline ? discussion?.id : undefined), url: noteUrl(item, note.id),
     meta: { number: item.iid, isPr: kind === 'mr', kind: 'comment', issueKind: kind, commentId: note.id,
-      ...note.position ? { path: note.position.new_path ?? note.position.old_path ?? undefined, line: note.position.new_line ?? note.position.old_line ?? null } : {} },
+      ...inline ? { inline: true, discussionId: discussion?.id, ...(discussion?.rootId != null ? { inReplyTo: discussion.rootId } : {}) } : {},
+      ...place ? { path: note.position?.new_path ?? note.position?.old_path ?? undefined, line: note.position?.new_line ?? note.position?.old_line ?? null } : {} },
   }
+}
+
+/** A pipeline transition snapshot as GitLab's pipelines and jobs APIs return it. */
+export const GitlabPipelineSchema = z.looseObject({
+  id: z.number().int().positive(), status: z.string(), ref: z.string().optional(), sha: z.string().optional(),
+  web_url: z.string().optional(), source: z.string().optional(),
+})
+export type GitlabPipeline = z.infer<typeof GitlabPipelineSchema>
+export const GitlabJobSchema = z.looseObject({
+  id: z.number(), name: z.string(), stage: z.string().optional(), status: z.string(), allow_failure: z.boolean().optional(),
+  web_url: z.string().optional(),
+})
+export type GitlabJob = z.infer<typeof GitlabJobSchema>
+export const PIPELINE_RUNNING = new Set(['pending', 'running', 'created', 'preparing', 'waiting_for_resource', 'manual'])
+/** Jobs whose failure fails the pipeline (allow_failure jobs do not); sorted by name. */
+export const pipelineFailures = (jobs: readonly GitlabJob[]): string[] =>
+  [...new Set(jobs.filter(job => job.status === 'failed' && job.allow_failure !== true).map(job => job.name))].sort()
+export const pipelineRunning = (jobs: readonly GitlabJob[]): string[] =>
+  [...new Set(jobs.filter(job => PIPELINE_RUNNING.has(job.status)).map(job => job.name))].sort()
+/** Formats a GitLab pipeline and its jobs as trigger text; `read` names the resource or API for details. */
+export function pipelineSummary(pipeline: GitlabPipeline, jobs: readonly GitlabJob[], where: string, read: string): string {
+  const failed = pipelineFailures(jobs)
+  const running = pipelineRunning(jobs)
+  const names = (list: string[]) => list.slice(0, 5).join(', ') + (list.length > 5 ? `, and ${list.length - 5} more` : '')
+  const at = `on ${where} at ${(pipeline.sha ?? '').slice(0, 7) || `pipeline #${pipeline.id}`}`
+  const still = running.length ? `; ${running.length} still running` : ''
+  const line = failed.length ? `CI failed ${failed.length}/${jobs.length} ${at}: ${names(failed)}${still}`
+    : running.length ? `CI running ${running.length}/${jobs.length} ${at}: ${names(running)}`
+      : `CI passed ${jobs.length}/${jobs.length} ${at}`
+  const status = `Pipeline #${pipeline.id} is ${pipeline.status}${jobs.some(job => job.allow_failure && job.status === 'failed') ? ' (some jobs allowed to fail)' : ''}.`
+  return `${line}\n${status}\nRead ${read} for every job.`
+}
+/** Builds a default-branch pipeline transition Trigger; default-branch CI has no conversation Channel. */
+export function branchCiTrigger(branch: string, pipeline: GitlabPipeline, revision: number, summary: string, url: string): Trigger {
+  return { id: key('gitlab-ci', `branch:${branch}`, String(revision)), source: SOURCE,
+    threads: [{ source: SOURCE, id: `ci:${branch}` }], actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(),
+    text: summary, url, meta: { ci: true, branch, sha: pipeline.sha ?? '', pipelineId: pipeline.id, revision } }
+}
+/** Builds a Merge Request pipeline transition Trigger on the MR's Thread and Channel. */
+export function mrCiTrigger(mr: { iid: number; web_url: string; author: GitlabUser }, pipeline: GitlabPipeline, revision: number, summary: string): Trigger {
+  return { id: key('gitlab-ci', String(mr.iid), String(revision)), source: SOURCE,
+    threads: [{ source: SOURCE, id: threadId('mr', mr.iid) }], actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(),
+    text: summary, channel: gitlabChannel('mr', mr.iid, mr.web_url), url: mr.web_url,
+    meta: { number: mr.iid, isPr: true, prAuthor: mr.author.username, ci: true, kind: 'ci', pipelineId: pipeline.id, revision } }
 }

@@ -14,13 +14,13 @@ import { sourceContextOf, type SourceContextDeps } from '../src/app/source-conte
 import { Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
 import { gitlabKind, pollRound } from '../src/sources/gitlab.ts'
-import { SOURCE, gitlabChannel, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, noteUrl } from '../src/sources/gitlab-trigger.ts'
+import { SOURCE, gitlabChannel, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, noteUrl, branchCiTrigger, pipelineSummary } from '../src/sources/gitlab-trigger.ts'
 import { sendGitlab, gitlabLink } from '../src/sources/gitlab-channel.ts'
 import { readGitlabConversation } from '../src/sources/gitlab-read.ts'
-import { readGitlabMr } from '../src/sources/gitlab-pull.ts'
+import { claimGitlabMr, gitlabPullEndNotices, observeGitlabMr, readGitlabMr } from '../src/sources/gitlab-pull.ts'
+import type { Ticket } from '../src/core/index.ts'
 import { gitCredentialScope, workerBin, workerGitConfig, writeEnvironment } from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
-import { SetupError } from '../src/setup.ts'
 
 const gitlabDeployment = (overrides: Partial<Deployment> = {}): Deployment => testDeployment({
   provider: 'gitlab', repository: 'acme/widgets',
@@ -77,8 +77,20 @@ describe('gitlab trigger mapping', () => {
       channel: { address: { kind: 'issue', number: '101', url: noteUrl(item as never, 55) } }, url: noteUrl(item as never, 55) })
     expect(gitlabNoteTrigger(note(56, { body: '   ' }) as never, item as never, 'issue', 'agent-bot')).toBeUndefined()
     expect(gitlabNoteTrigger(note(57, { system: true, body: 'changed label' }) as never, item as never, 'issue', 'agent-bot')?.text).toBe('changed label')
+    const diff = gitlabNoteTrigger(note(58, { type: 'DiffNote', position: { new_path: 'src/a.ts', new_line: 12 }, body: '@agent-bot fix this line' }) as never,
+      { ...item, iid: 7, web_url: 'https://gitlab.acme.test/acme/widgets/-/merge_requests/7' } as never, 'mr', 'agent-bot',
+      { id: 'disc-1', inline: true, rootId: 58 })
+    expect(diff).toMatchObject({ channel: { thread: 'gitlab:mr:7', address: { kind: 'mr', number: '7', discussionId: 'disc-1' } },
+      meta: { inline: true, discussionId: 'disc-1', path: 'src/a.ts', line: 12, kind: 'comment', issueKind: 'mr' }, text: expect.stringContaining('src/a.ts:12') })
     expect(gitlabChannel('mr', 7, 'url')).toEqual({ source: SOURCE, thread: 'gitlab:mr:7', address: { kind: 'mr', number: '7', url: 'url' } })
     expect(gitlabThreadKey('issue', 5)).toBe('gitlab:issue:5')
+    const pipeline = { id: 500, status: 'failed', sha: 'abcdef1234567', web_url: 'https://gitlab.acme.test/p/500' }
+    const jobs = [{ id: 1, name: 'test', status: 'failed' }, { id: 2, name: 'optional', status: 'failed', allow_failure: true },
+      { id: 3, name: 'build', status: 'running' }]
+    expect(pipelineSummary(pipeline, jobs, 'main', 'gitlab/pipelines/500/jobs')).toContain('CI failed 1/3 on main at abcdef1: test; 1 still running')
+    const branchCi = branchCiTrigger('main', pipeline, 1, 'summary', 'url')
+    expect(branchCi).toMatchObject({ id: key('gitlab-ci', 'branch:main', '1'), threads: [{ source: SOURCE, id: 'ci:main' }],
+      meta: { ci: true, branch: 'main', sha: 'abcdef1234567', pipelineId: 500, revision: 1 } })
   })
 })
 
@@ -195,6 +207,107 @@ describe('gitlab polling and replies', () => {
     commandSpy.mockResolvedValue([])
     expect(await sendGitlab(h, message)).toBe('gone')
     expect(gitlabLink({ kind: 'mr', number: '7', url: 'u' }, {})).toEqual({ url: 'u', label: { zh: 'GitLab MR !7', en: 'GitLab MR !7' } })
+  })
+  it('replies to a Merge Request diff discussion in that discussion endpoint', async () => {
+    const h = host()
+    const pagesSpy = vi.spyOn(h.commands, 'glabPages').mockResolvedValue([{ id: 'disc-1', individual_note: false,
+      notes: [{ id: 1, author: { username: 'bob' }, body: 'please fix' }] }] as never)
+    const apiSpy = vi.spyOn(h.commands, 'glabApi').mockResolvedValue({} as never)
+    const message = { id: 'diff-reply', channel: gitlabChannel('mr', 8, 'https://gitlab.acme.test/acme/widgets/-/merge_requests/8#note_70', 'disc-1'),
+      text: 'Done', kind: 'reply' as const }
+    expect(await sendGitlab(h, message)).toBe('sent')
+    expect(pagesSpy).toHaveBeenCalledWith(expect.anything(), 'merge_requests/8/discussions')
+    expect(apiSpy).toHaveBeenCalledWith(expect.anything(), 'merge_requests/8/discussions/disc-1/notes', '--method', 'POST', '--raw-field', 'body=Done\n\n<!-- dsh-superagent:diff-reply -->')
+    expect(gitlabLink({ kind: 'mr', number: '8', url: 'u', discussionId: 'disc-1' }, {})).toMatchObject({ label: { en: 'Comment thread on GitLab MR !8' } })
+  })
+  it('polls Merge Request discussions for diff-note mentions and marks their thread', async () => {
+    const h = host()
+    h.state.set(KV.gitlab.since, '2020-01-01T00:00:00Z')
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    const mr = { ...issue(8), web_url: 'https://gitlab.acme.test/acme/widgets/-/merge_requests/8', source_branch: 'fix', target_branch: 'main' }
+    vi.spyOn(h.commands, 'glabRaw').mockImplementation(async (path) => {
+      if (path.startsWith('issues?')) return '[]'
+      if (path.startsWith('merge_requests?')) return JSON.stringify([mr])
+      if (path.startsWith('merge_requests/8/discussions')) return JSON.stringify([{ id: 'disc-1', individual_note: false, notes: [
+        { id: 70, body: '@agent-bot fix this line', author: { id: 9, username: 'alice' }, created_at: '2020-01-02T01:00:00Z', updated_at: null,
+          type: 'DiffNote', position: { new_path: 'src/a.ts', new_line: 12 } }] }])
+      return '[]'
+    })
+    await pollRound(h, new AbortController().signal)
+    const received = h.receive.mock.calls.map(([trigger]) => trigger)
+    const comment = received.find(trigger => trigger.id === key('gitlab-note', 'mr', '8', '70', ''))
+    expect(comment).toMatchObject({ meta: { inline: true, discussionId: 'disc-1', kind: 'comment', issueKind: 'mr', isPr: true, path: 'src/a.ts', line: 12 },
+      channel: { thread: 'gitlab:mr:8', address: { kind: 'mr', number: '8', discussionId: 'disc-1' } }, addressed: 'mention' })
+  })
+  it('sends a default-branch Pipeline trigger only when failing jobs change after the baseline', async () => {
+    const h = host()
+    const settings = h.store.settings()
+    h.store.saveSettings({ ...settings, sources: { ...settings.sources, gitlab: { enabled: true,
+      config: { ...settings.sources.gitlab!.config, observeCi: true } } } })
+    h.state.set(KV.gitlab.since, '2020-01-01T00:00:00Z')
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    let failed = false
+    vi.spyOn(h.commands, 'glabRaw').mockImplementation(async (path) => {
+      if (path === '') return JSON.stringify({ default_branch: 'main' })
+      if (path.startsWith('pipelines?ref=main')) return JSON.stringify([{ id: 500, status: failed ? 'failed' : 'success', ref: 'main', sha: 'abcdef1234567',
+        web_url: 'https://gitlab.acme.test/acme/widgets/-/pipelines/500' }])
+      if (path.startsWith('pipelines/500/jobs')) return JSON.stringify(failed ? [{ id: 1, name: 'test', status: 'failed' }] : [{ id: 1, name: 'test', status: 'success' }])
+      return '[]'
+    })
+    await pollRound(h, new AbortController().signal)
+    expect(h.receive).not.toHaveBeenCalled()
+    expect(h.state.get(KV.gitlab.branchCi)).toMatchObject({ branch: 'main', failures: [], revision: 0 })
+    failed = true
+    h.receive.mockClear()
+    await pollRound(h, new AbortController().signal)
+    const received = h.receive.mock.calls.map(([trigger]) => trigger)
+    expect(received).toHaveLength(1)
+    expect(received[0]).toMatchObject({ id: key('gitlab-ci', 'branch:main', '1'), threads: [{ source: SOURCE, id: 'ci:main' }],
+      meta: { ci: true, branch: 'main', revision: 1 } })
+    expect(received[0]!.text).toContain('CI failed 1/1 on main at abcdef1: test')
+    expect(h.state.get(KV.gitlab.branchCi)).toMatchObject({ failures: ['test'], revision: 1 })
+  })
+  it('binds an open agent Merge Request and reports merged/closed states to the ticket', async () => {
+    const h = host()
+    const item = issue(8, { web_url: 'https://gitlab.acme.test/acme/widgets/-/merge_requests/8' })
+    const trigger = gitlabItemTrigger({ ...item, iid: 8 } as never, 'mr', 'agent-bot')
+    const ticket = { id: 't1', title: 'Fix', decisionId: 'd1', channels: [], inputs: [], undelivered: [],
+      mandate: { strength: 'explicit', policyVersion: 'v1', basis: { via: 'listed', sender: 'alice' }, actor: { source: SOURCE, id: 'alice' }, scope: 'small' },
+      assignments: [], createdAt: '2020-01-02T00:00:00Z', updatedAt: '2020-01-02T00:00:00Z',
+      origin: { triggerId: trigger.id, triggerIds: [trigger.id] }, execution: { name: 'fix-mr', directory: '/tmp/t1', assignment: '' }, follows: [] } as Ticket
+    vi.spyOn(h.tickets, 'get').mockReturnValue(ticket as never)
+    vi.spyOn(h.tickets, 'open').mockReturnValue([ticket] as never)
+    vi.spyOn(h.triggers, 'get').mockReturnValue(trigger)
+    const bind = vi.spyOn(h.tickets, 'bindThread').mockImplementation(() => ticket as never)
+    const closed = vi.spyOn(h.tickets, 'threadClosed').mockImplementation(() => {})
+    const mr = { iid: 8, number: 8, state: 'opened', web_url: item.web_url, author: { id: 7, username: 'agent-bot', name: 'Bot' },
+      source_branch: 'agent/fix-mr', target_branch: 'main', title: 'Fix' }
+    expect(claimGitlabMr(h, 't1', mr as never)).toBeUndefined()
+    expect(bind).toHaveBeenCalledWith('t1', { source: SOURCE, id: 'mr:8' }, true)
+    ticket.follows = [{ thread: 'gitlab:mr:8', own: true }]
+    const ended = await observeGitlabMr(h, { ...mr, state: 'merged', merged_at: '2020-01-03T00:00:00Z', closed_at: null } as never)
+    expect(ended).toBe(true)
+    expect(closed).toHaveBeenCalledWith({ source: SOURCE, id: 'mr:8' }, 'merged', '2020-01-03T00:00:00Z')
+    const notices = gitlabPullEndNotices({ ...ticket, ended: { at: '2020-01-03T00:00:00Z', outcome: 'merged', by: 'merge' },
+      follows: [{ thread: 'gitlab:mr:8', own: true, closed: { at: '2020-01-03T00:00:00Z' } }],
+      channels: [{ source: 'feishu', thread: 'feishu:chat:root', address: { chatId: 'oc_team' } }, { source: SOURCE, thread: 'gitlab:mr:8', address: { kind: 'mr', number: '8' } }] } as never,
+      '修复这个按钮', gitlabDeployment().gitlab)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ kind: 'notice', channel: { source: 'feishu' }, text: '[MR !8](https://gitlab.acme.test/acme/widgets/-/merge_requests/8) 已合并。' })
+  })
+})
+
+describe('gitlab prompts and skill', () => {
+  it('registers the bundled GitLab skill only on a GitLab deployment', async () => {
+    const { Prompts, defaultPrompts } = await import('../src/app/prompts.ts')
+    const { Store } = await import('../src/app/store.ts')
+    const store = new Store(join(mkdtempSync(join(tmpdir(), 'gitlab-prompt-')), 'db.sqlite'))
+    const gitlab = new Prompts(store, () => 100000, () => undefined, () => false, () => true)
+    const names = gitlab.skills(defaultPrompts()).map(([name]) => name)
+    expect(names).toEqual(['github', 'gitlab'])
+    expect(gitlab.skills(defaultPrompts())[1]![1]).toContain('glab api')
+    expect(new Prompts(store, () => 100000, () => undefined, () => false).skills(defaultPrompts()).map(([name]) => name)).toEqual(['github'])
+    store.close()
   })
 })
 

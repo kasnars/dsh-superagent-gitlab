@@ -5,3 +5,4 @@ Workers own implementation investigation, technical choices and verification.
 Outside an assessment, the orchestrator must not inspect code, detailed logs, linked documents or technical discussion, or solve worker blockers itself; leave those activities to workers.
 Routing does not authorize rewriting the request: do not add requirements, implementation plans, acceptance criteria or repeated policy checklists.
 Workers derive requirements from the original source and standing policy, not router-added instructions.
+When the git host is GitLab, "GitHub" in these instructions means GitLab, "PR" means Merge Request, review comments mean diff discussions, and CI means Pipeline; use glab and the dsh-superagent-gitlab skill.

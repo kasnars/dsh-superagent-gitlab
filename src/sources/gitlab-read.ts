@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { validItems, type Commands, type Tally } from '../infra/commands.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
-import { GitlabItemSchema, GitlabNoteSchema, noteUrl, type GitlabItem, type GitlabItemKind, type GitlabNote } from './gitlab-trigger.ts'
+import { GitlabItemSchema, GitlabJobSchema, GitlabNoteSchema, noteUrl, type GitlabItem, type GitlabItemKind, type GitlabJob, type GitlabNote } from './gitlab-trigger.ts'
 
 const basePath = (kind: GitlabItemKind, iid: number): string => kind === 'mr' ? `merge_requests/${iid}` : `issues/${iid}`
 export const gitlabItemPath = basePath
@@ -43,6 +43,11 @@ export async function readGitlabConversation(commands: Commands, kind: GitlabIte
 export const gitlabThreadContext: ThreadContext<unknown> = {
   messageId: trigger => trigger.url ?? '',
   read: async (commands, trigger, part, cursor) => {
+    // A default-branch pipeline has no conversation; its Trigger carries the pipeline summary.
+    if (trigger.meta.ci === true && typeof trigger.meta.branch === 'string') {
+      const message = { id: trigger.url ?? trigger.id, from: 'CI', at: trigger.at, text: trigger.text, url: trigger.url ?? '', bot: true as const }
+      return { messages: [message], body: { status: 'branch_ci', messages: [message] }, status: 'branch_ci' }
+    }
     const kind = (trigger.meta.issueKind ?? trigger.meta.kind) as GitlabItemKind | undefined
     const iid = Number(trigger.meta.number)
     if (!kind || !iid) throw new Error('GitLab Trigger has no Issue or Merge Request number')
@@ -54,4 +59,36 @@ export const gitlabThreadContext: ThreadContext<unknown> = {
     const body = await readGitlabConversation(commands, kind, iid, Number(cursor ?? '1'))
     return { messages: body.messages, next: body.next, body }
   },
+}
+
+const jobLine = (job: GitlabJob) => ({ id: job.id, name: job.name, stage: job.stage, status: job.status,
+  ...(job.allow_failure ? { allow_failure: true } : {}), ...(job.web_url ? { url: job.web_url } : {}) })
+
+/**
+ * Reads a GitLab resource for workers and the main Session: a pipeline's jobs or an Issue/Merge Request's summary and
+ * conversation pages as model-facing messages rather than raw GitLab API records.
+ */
+export async function readGitlab(commands: Commands, resource: string): Promise<unknown> {
+  const pipeline = /^gitlab\/pipelines\/([1-9]\d*)\/jobs(?:\/([1-9]\d*))?$/.exec(resource)
+  if (pipeline) {
+    const jobs = await commands.glabPages(GitlabJobSchema, `pipelines/${pipeline[1]}/jobs`)
+    const page = Number(pipeline[2] ?? '1')
+    const items = jobs.slice((page - 1) * 20, page * 20).map(jobLine)
+    return { pipeline_id: Number(pipeline[1]), jobs: items, total: jobs.length,
+      ...jobs.length > page * 20 ? { next_resource: `gitlab/pipelines/${pipeline[1]}/jobs/${page + 1}` } : {} }
+  }
+  const match = /^gitlab\/(issues|merge_requests)\/([1-9]\d*)(?:\/(notes|codelines)\/([1-9]\d*))?$/.exec(resource)
+  if (!match) throw new Error('Use gitlab/pipelines/<id>/jobs, gitlab/issues/<iid>, or gitlab/merge_requests/<iid>; append /notes/<page> for more')
+  const kind: GitlabItemKind = match[1] === 'merge_requests' ? 'mr' : 'issue'
+  const iid = Number(match[2])
+  if (match[3] === 'notes') {
+    const page = Number(match[4] ?? '1')
+    const conversation = await readGitlabConversation(commands, kind, iid, page)
+    return { messages: conversation.messages, ...conversation.next ? { next_resource: `gitlab/${match[1]}/${iid}/notes/${conversation.next}` } : {} }
+  }
+  if (match[3] === 'codelines') throw new Error('Read a Merge Request conversation with gitlab/merge_requests/<iid>/notes/<page>; diff notes carry their file and line')
+  const item = await readItem(commands, kind, iid)
+  return { number: item.iid, title: item.title, state: item.state, ...(kind === 'mr' ? { source_branch: item.source_branch, target_branch: item.target_branch } : {}),
+    ...item.labels?.length ? { labels: item.labels.map(label => typeof label === 'string' ? label : label.name) } : {},
+    ...itemMessage(item), note: `Read gitlab/${match[1]}/${iid}/notes/1 for the conversation` }
 }

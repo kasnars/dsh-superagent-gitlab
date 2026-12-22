@@ -1,16 +1,18 @@
 /** GitLab Source kind definition, REST API v4 polling loop over self-hosted GitLab, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { key, type Thread, type Trigger } from '../core/index.ts'
+import { key, type Thread, type ThreadFact, type Trigger } from '../core/index.ts'
 import { GitlabAccountsSchema } from '../deployment.ts'
 import { validItems, type Tally } from '../infra/commands.ts'
-import { sameName, escapeRegExp } from '../infra/text.ts'
+import { sameName } from '../infra/text.ts'
 import { KV } from '../kv.ts'
 import { sendGitlab, gitlabLink } from './gitlab-channel.ts'
-import { gitlabThreadContext } from './gitlab-read.ts'
-import { gitlabItemPath, readGitlabConversation } from './gitlab-read.ts'
-import { SOURCE, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, GitlabItemSchema, GitlabNoteSchema,
-  type GitlabItem, type GitlabItemKind, type GitlabNote } from './gitlab-trigger.ts'
+import { gitlabThreadContext, readGitlabConversation } from './gitlab-read.ts'
+import { SOURCE, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, GitlabItemSchema, GitlabNoteSchema, GitlabDiscussionSchema,
+  GitlabJobSchema, GitlabPipelineSchema, branchCiTrigger, mrCiTrigger, pipelineFailures, pipelineRunning, pipelineSummary,
+  type GitlabItem, type GitlabItemKind, type GitlabNote, type GitlabJob, type GitlabPipeline } from './gitlab-trigger.ts'
+import { gitlabItemPath } from './gitlab-read.ts'
+import { gitlabMrsOf, observeGitlabMr, readGitlabMr } from './gitlab-pull.ts'
 import { health, sourceContext, type Health, type SourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { cursorAt, pause, polled } from './poll.ts'
@@ -21,11 +23,14 @@ const GitlabConfigSchema = GitlabAccountsSchema.extend({
   observeIssues: z.boolean().default(false),
   observeMrs: z.boolean().default(false),
   observeComments: z.boolean().default(false),
+  observeCi: z.boolean().default(false),
 }).strict()
 export type GitlabConfig = z.infer<typeof GitlabConfigSchema>
-const OBSERVED = { issue: 'observeIssues', mr: 'observeMrs', comment: 'observeComments' } as const
+const OBSERVED = { issue: 'observeIssues', mr: 'observeMrs', comment: 'observeComments', ci: 'observeCi' } as const
 type Scope = keyof typeof OBSERVED
-const scopeOf = (meta: Record<string, unknown>): Scope | undefined => meta.kind === 'issue' ? 'issue' : meta.kind === 'mr' ? 'mr' : meta.kind === 'comment' ? 'comment' : undefined
+const scopeOf = (meta: Record<string, unknown>): Scope | undefined =>
+  meta.ci === true ? typeof meta.branch === 'string' ? 'ci' : undefined
+    : meta.kind === 'issue' ? 'issue' : meta.kind === 'mr' ? 'mr' : meta.kind === 'comment' ? 'comment' : undefined
 
 export const gitlabKind: SourceKind<GitlabConfig> = {
   kind: SOURCE,
@@ -51,6 +56,8 @@ export const gitlabKind: SourceKind<GitlabConfig> = {
       hint: { zh: '打开后，没有 @ 智能体的新 Merge Request 也会收到，由策略的接收表决定是否成为候选。', en: 'New Merge Requests that do not mention the agent are received too and the Policy decides.' } },
     { key: 'observeComments', type: 'switch', label: { zh: '接收项目里的评论', en: 'Receive comments in the project' },
       hint: { zh: '打开后，Issue 和 MR 上没有 @ 智能体的评论也会收到，由策略的接收表决定是否成为候选。', en: 'Comments that do not mention the agent are received too and the Policy decides.' } },
+    { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 Pipeline CI', en: 'Receive the default branch Pipeline CI' },
+      hint: { zh: '打开后，默认分支的 Pipeline 失败和恢复会收到，由策略的接收表决定是否成为候选。', en: 'Failures of the default branch pipeline, and its recovery, are received and the Policy decides.' } },
   ],
   scope: ({ meta }, config) => {
     const row = scopeOf(meta)
@@ -80,7 +87,10 @@ export const gitlabKind: SourceKind<GitlabConfig> = {
       const row = (id: Scope, label: Localized) => ({ id, label, note: note(config[OBSERVED[id]]),
         cells: { listedUnaddressed: !!config[OBSERVED[id]], unlistedAddressed: true, unlistedUnaddressed: !!config[OBSERVED[id]] } })
       return [row('issue', { zh: '新 Issue', en: 'New Issues' }), row('mr', { zh: '新 MR', en: 'New Merge Requests' }),
-        row('comment', { zh: '评论', en: 'Comments' })]
+        row('comment', { zh: '评论', en: 'Comments' }),
+        { id: 'ci' as const, label: { zh: '默认分支的 Pipeline CI', en: 'Default branch Pipeline CI' },
+          note: config.observeCi ? { zh: '接收', en: 'Received' } : { zh: '不接收', en: 'Not received' },
+          cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: !!config.observeCi } }]
     },
   },
   environment: {
@@ -91,6 +101,7 @@ export const gitlabKind: SourceKind<GitlabConfig> = {
       { key: 'DSH_SUPERAGENT_GITLAB_COMMIT_EMAIL', description: { zh: '智能体账号的提交邮箱', en: 'Commit email of the agent\'s GitLab account' } },
       { key: 'DSH_SUPERAGENT_GITLAB_NUMBER', description: { zh: '接下工单的 Issue 或 MR 编号；不是从 GitLab 来的时为空', en: 'Number of the Issue or MR that started the ticket; empty otherwise' } },
       { key: 'DSH_SUPERAGENT_GITLAB_KIND', description: { zh: '接下工单的对象类型：issue、mr 或 comment；不是从 GitLab 来的时为空', en: 'issue, mr or comment that started the ticket; empty otherwise' } },
+      { key: 'DSH_SUPERAGENT_GITLAB_PR_HEAD', description: { zh: '接下工单的 MR 的 head 引用 refs/merge-requests/<编号>/head；不是 MR 时为空', en: 'Head ref refs/merge-requests/<number>/head of the MR that started the ticket; empty when it was not an MR' } },
     ],
     values: ({ deployment, trigger }) => {
       const target = deployment.gitlab
@@ -103,6 +114,7 @@ export const gitlabKind: SourceKind<GitlabConfig> = {
         DSH_SUPERAGENT_GITLAB_COMMIT_EMAIL: target?.email ?? '',
         DSH_SUPERAGENT_GITLAB_NUMBER: number ? String(number) : '',
         DSH_SUPERAGENT_GITLAB_KIND: fromSource ? String(trigger?.meta.issueKind ?? trigger?.meta.kind ?? '') : '',
+        DSH_SUPERAGENT_GITLAB_PR_HEAD: number && trigger?.meta.isPr === true ? `refs/merge-requests/${number}/head` : '',
       }
     },
   },
@@ -159,16 +171,31 @@ const stopped = (ctx: SourceContext, round: Round): boolean => !!round.signal?.a
 /** Helper text for GitLab timestamps; returns epoch ms or NaN. */
 const timeOf = (item: { updated_at?: string | null; created_at?: string | null }): number => Date.parse(item.updated_at ?? item.created_at ?? '')
 
-async function readNotes(ctx: SourceContext, round: Round, item: GitlabItem, kind: GitlabItemKind, since: string, agent: string): Promise<void> {
+interface NoteEntry { note: GitlabNote; discussion?: { id: string; inline?: boolean; rootId?: number } }
+/** Reads all notes of an Item: Issue notes from `/notes`, Merge Request notes from `/discussions` so diff threads keep their discussion ID. */
+async function readNoteEntries(ctx: SourceContext, round: Round, item: GitlabItem, kind: GitlabItemKind): Promise<NoteEntry[]> {
   const base = gitlabItemPath(kind, item.iid)
-  const notes = await ctx.commands.withSignal(round.signal).glabPages(GitlabNoteSchema, `${base}/notes?sort=asc&order_by=created_at`, round.tally)
-  for (const note of notes) {
+  const commands = ctx.commands.withSignal(round.signal)
+  if (kind === 'mr') {
+    const discussions = await commands.glabPages(GitlabDiscussionSchema, `${base}/discussions`, round.tally)
+    return discussions.flatMap(discussion => {
+      const inline = discussion.individual_note !== true && discussion.notes.some(note => note.type === 'DiffNote' || !!note.position)
+      const rootId = discussion.notes[0]?.id
+      return discussion.notes.map(note => ({ note, discussion: { id: discussion.id, inline, ...(rootId != null ? { rootId } : {}) } }))
+    })
+  }
+  const notes = await commands.glabPages(GitlabNoteSchema, `${base}/notes?sort=asc&order_by=created_at`, round.tally)
+  return notes.map(note => ({ note }))
+}
+async function readNotes(ctx: SourceContext, round: Round, item: GitlabItem, kind: GitlabItemKind, since: string, agent: string): Promise<void> {
+  const entries = await readNoteEntries(ctx, round, item, kind)
+  for (const { note, discussion } of entries) {
     if (stopped(ctx, round)) throw new Error('The GitLab Source stopped during the poll')
     if (note.system || note.internal) continue
     if (sameName(note.author.username, agent)) continue
     if (!Number.isFinite(timeOf(note)) || timeOf(note) < Date.parse(since)) continue
     if (note.type === 'DiffNote' && !(note.body ?? '').trim()) continue
-    const trigger = gitlabNoteTrigger(note, item, kind, agent)
+    const trigger = gitlabNoteTrigger(note, item, kind, agent, discussion)
     if (trigger?.text) await ctx.receive(trigger)
   }
 }
@@ -198,6 +225,8 @@ async function pollStream(ctx: SourceContext, round: Round, path: string, kind: 
 }
 
 async function pollThread(ctx: SourceContext, round: Round, thread: Thread, since: string, agent: string): Promise<void> {
+  // A default-branch pipeline Thread has no Issue or MR to read; its CI arrives as Triggers.
+  if (thread.ref.id.startsWith('ci:')) return
   const [kind, raw] = thread.ref.id.split(':') as [GitlabItemKind | undefined, string | undefined]
   const iid = Number(raw)
   if ((kind !== 'issue' && kind !== 'mr') || !iid) throw new Error(`Subscribed Thread has no GitLab Issue or MR: ${thread.key}`)
@@ -208,9 +237,91 @@ async function pollThread(ctx: SourceContext, round: Round, thread: Thread, sinc
   ctx.state.set(KV.gitlab.thread(thread.key), cursorAt(round.started))
 }
 
+/** GitLab pipeline fact shown on MR and default-branch CI Threads. */
+function pipelineFact(pipeline: GitlabPipeline, jobs: readonly GitlabJob[]): ThreadFact {
+  const failed = pipelineFailures(jobs)
+  const running = pipelineRunning(jobs)
+  if (failed.length || pipeline.status === 'failed') {
+    return { label: { zh: 'CI 失败', en: 'CI failed' }, value: String(failed.length || 1), problem: true }
+  }
+  if (running.length || ['pending', 'running', 'created', 'preparing', 'waiting_for_resource'].includes(pipeline.status)) {
+    return { label: { zh: 'CI 进行中', en: 'CI running' }, value: String(running.length || 1) }
+  }
+  if (pipeline.status === 'canceled' || pipeline.status === 'skipped') return { label: 'CI', value: pipeline.status }
+  return { label: 'CI', value: { zh: '通过', en: 'passed' } }
+}
+const pipelineFingerprint = (pipeline: GitlabPipeline, jobs: readonly GitlabJob[]): string => key(JSON.stringify({
+  id: pipeline.id, status: pipeline.status, sha: pipeline.sha ?? '',
+  jobs: jobs.map(job => ({ name: job.name, status: job.status, allow_failure: job.allow_failure === true })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+}))
+
+/** Polls the default-branch pipeline, emitting a Trigger only when the set of failing jobs changes after the initial baseline. */
+async function pollBranchPipeline(ctx: SourceContext, round: Round): Promise<void> {
+  const commands = ctx.commands.withSignal(round.signal)
+  const info = await commands.glabApi(z.looseObject({ default_branch: z.string() }), '')
+  const branch = info.default_branch
+  const pipelines = await commands.glabPages(GitlabPipelineSchema, `pipelines?ref=${encodeURIComponent(branch)}&order_by=id&sort=desc`, round.tally)
+  const pipeline = pipelines[0]
+  if (!pipeline) return
+  const jobs = await commands.glabPages(GitlabJobSchema, `pipelines/${pipeline.id}/jobs`, round.tally)
+  const previous = ctx.state.get(KV.gitlab.branchCi)
+  const known = previous?.branch === branch ? previous.failures : undefined
+  const failures = pipelineFailures(jobs)
+  const running = pipelineRunning(jobs)
+  // Retain previous failures while jobs are still running so recovery is reported only once all jobs pass.
+  const now = failures.length || !running.length ? failures : known ?? []
+  let revision = previous?.revision ?? 0
+  if (known && JSON.stringify(now) !== JSON.stringify(known)) {
+    revision += 1
+    const target = ctx.deployment.gitlab!
+    const summary = pipelineSummary(pipeline, jobs, branch, `gitlab/pipelines/${pipeline.id}/jobs`)
+    const url = pipeline.web_url ?? `${target.baseUrl}/${target.project}/-/pipelines/${pipeline.id}`
+    await ctx.receive(branchCiTrigger(branch, pipeline, revision, summary, url))
+    ctx.threads.describe(`${SOURCE}:ci:${branch}`, { label: `CI on ${branch}`, facts: { ci: pipelineFact(pipeline, jobs) } })
+  }
+  ctx.state.set(KV.gitlab.branchCi, { branch, failures: now, revision })
+}
+
+/** Polls Merge Requests of open tickets: merge/close ends the ticket, and changed pipeline jobs produce a CI Trigger. */
+async function pollTicketMrs(ctx: SourceContext, round: Round): Promise<void> {
+  const numbers = new Set<number>()
+  for (const ticket of ctx.tickets.open()) {
+    for (const number of gitlabMrsOf(ticket, true)) numbers.add(number)
+    const origin = ctx.triggers.get(ticket.origin.triggerId)
+    if (origin?.source === SOURCE && origin.meta.isPr === true && Number(origin.meta.number) > 0) numbers.add(Number(origin.meta.number))
+  }
+  for (const number of numbers) {
+    if (stopped(ctx, round)) return
+    try {
+      const mr = await readGitlabMr(ctx, number, round.signal)
+      const thread = gitlabThreadKey('mr', number)
+      ctx.threads.patch(thread, { number, isPr: true, url: mr.web_url, prAuthor: mr.author.username, ...(mr.title ? { title: mr.title } : {}) })
+      if (mr.title) ctx.threads.describe(thread, { label: `!${number} ${mr.title}`, url: mr.web_url, facts: { number: { value: `!${number}` } } })
+      const ended = await observeGitlabMr(ctx, mr)
+      if (ended) continue
+      const pipeline = mr.head_pipeline
+      if (!pipeline) continue
+      const jobs = await ctx.commands.withSignal(round.signal).glabPages(GitlabJobSchema, `pipelines/${pipeline.id}/jobs`, round.tally)
+      const fingerprint = pipelineFingerprint(pipeline, jobs)
+      const previous = ctx.state.get(KV.gitlab.ci(number))
+      if (previous?.fingerprint === fingerprint) continue
+      const revision = previous ? previous.revision + 1 : 0
+      if (previous) {
+        await ctx.receive(mrCiTrigger(mr, pipeline, revision, pipelineSummary(pipeline, jobs, `MR !${number}`, `gitlab/pipelines/${pipeline.id}/jobs`)))
+      }
+      ctx.state.set(KV.gitlab.ci(number), { fingerprint, revision })
+      ctx.threads.describe(thread, { facts: { ci: pipelineFact(pipeline, jobs) } })
+    } catch (error) {
+      if (stopped(ctx, round)) return
+      round.failures.push(`MR !${number}: ${String(error)}`)
+    }
+  }
+}
+
 /**
- * One GitLab polling round: Issues and Merge Requests updated since the last cursor, their recent notes, and subscribed
- * subscribed Thread notes. Stable Trigger IDs make the overlap window idempotent; individual failures are collected and fail the round.
+ * One GitLab polling round: Issues and Merge Requests updated since the last cursor, their recent notes and diff
+ * discussions, subscribed Thread notes, Merge Request merge/close lifecycle with pipeline CI, and the default-branch
+ * pipeline. Stable Trigger IDs make the overlap window idempotent; individual failures are collected and fail the round.
  */
 export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promise<void> {
   const config = ctx.config<GitlabConfig>(SOURCE)
@@ -241,6 +352,15 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
       ctx.threads.patch(thread.key, { pollError: String(error) })
       round.failures.push(`${thread.key}: ${String(error)}`)
     }
+  }
+  try { await pollTicketMrs(ctx, round) }
+  catch (error) { if (!stopped(ctx, round)) round.failures.push(`Merge Request lifecycle: ${String(error)}`) }
+  if (!config.observeCi) {
+    const seen = ctx.state.get(KV.gitlab.branchCi)
+    ctx.state.set(KV.gitlab.branchCi, seen && { revision: seen.revision })
+  } else {
+    try { await pollBranchPipeline(ctx, round) }
+    catch (error) { if (!stopped(ctx, round)) round.failures.push(`default branch CI: ${String(error)}`) }
   }
   if (signal?.aborted) return
   ctx.state.set(KV.gitlab.since, cursorAt(round.started))
