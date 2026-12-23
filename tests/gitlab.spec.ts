@@ -278,6 +278,10 @@ describe('gitlab polling and replies', () => {
     expect(comment).toMatchObject({ meta: { inline: true, discussionId: 'disc-1', kind: 'comment', issueKind: 'mr', isPr: true, path: 'src/a.ts', line: 12 },
       channel: { thread: 'gitlab:mr:8', address: { kind: 'mr', number: '8', discussionId: 'disc-1' } }, addressed: 'mention' })
   })
+  it.each(['canceled', 'skipped', 'manual', 'failed', 'pending', 'running'])('never calls %s a success with no jobs', status => {
+    expect(pipelineSummary({ id: 1, status }, [], 'main', 'jobs')).not.toContain('passed')
+  })
+
   it('sends a default-branch Pipeline trigger only when failing jobs change after the baseline', async () => {
     const h = host()
     const settings = h.store.settings()
@@ -286,10 +290,14 @@ describe('gitlab polling and replies', () => {
     h.state.set(KV.gitlab.since, '2020-01-01T00:00:00Z')
     vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
     let failed = false
+    let status = 'success'
     vi.spyOn(h.commands, 'glabRaw').mockImplementation(async (path) => {
       if (path === '') return JSON.stringify({ default_branch: 'main' })
-      if (path.startsWith('pipelines?ref=main')) return JSON.stringify([{ id: 500, status: failed ? 'failed' : 'success', ref: 'main', sha: 'abcdef1234567',
+      if (path.startsWith('pipelines?ref=main')) {
+        expect(path).toContain('&per_page=1')
+        return JSON.stringify([{ id: 500, status, ref: 'main', sha: 'abcdef1234567',
         web_url: 'https://gitlab.acme.test/acme/widgets/-/pipelines/500' }])
+      }
       if (path.startsWith('pipelines/500/jobs')) return JSON.stringify(failed ? [{ id: 1, name: 'test', status: 'failed' }] : [{ id: 1, name: 'test', status: 'success' }])
       return '[]'
     })
@@ -297,6 +305,7 @@ describe('gitlab polling and replies', () => {
     expect(h.receive).not.toHaveBeenCalled()
     expect(h.state.get(KV.gitlab.branchCi)).toMatchObject({ branch: 'main', failures: [], revision: 0 })
     failed = true
+    status = 'failed'
     h.receive.mockClear()
     await pollRound(h, new AbortController().signal)
     const received = h.receive.mock.calls.map(([trigger]) => trigger)
@@ -305,7 +314,32 @@ describe('gitlab polling and replies', () => {
       meta: { ci: true, branch: 'main', revision: 1 } })
     expect(received[0]!.text).toContain('CI failed 1/1 on main at abcdef1: test')
     expect(h.state.get(KV.gitlab.branchCi)).toMatchObject({ failures: ['test'], revision: 1 })
+    failed = false
+    for (status of ['running', 'canceled', 'skipped']) await pollRound(h)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    status = 'success'
+    await pollRound(h)
+    expect(h.receive).toHaveBeenCalledTimes(2)
+    expect(h.state.get(KV.gitlab.branchCi)?.failures).toEqual([])
   })
+  it('updates MR progress without triggering until failures change or recover', async () => {
+    const h = host()
+    const ticket = { origin: { triggerId: 'origin' }, follows: [{ thread: 'gitlab:mr:8', own: true }] } as Ticket
+    vi.spyOn(h.tickets, 'open').mockReturnValue([ticket])
+    vi.spyOn(h.triggers, 'get').mockReturnValue(undefined)
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    let status = 'running'
+    let id = 1
+    vi.spyOn(h.commands, 'glabRaw').mockImplementation(async path => path === 'merge_requests/8'
+      ? JSON.stringify({ ...issue(8), source_branch: 'fix', head_pipeline: { id, status } }) : '[]')
+    for (status of ['running', 'success', 'failed', 'pending', 'failed', 'canceled', 'success']) {
+      id++
+      await pollRound(h)
+    }
+    expect(h.receive.mock.calls.map(([event]) => event.meta.pipelineId)).toEqual([4, 8])
+    expect(h.receive.mock.calls[0]?.[0].text).toContain('CI failed')
+  })
+
   it('binds an open agent Merge Request and reports merged/closed states to the ticket', async () => {
     const h = host()
     const item = issue(8, { web_url: 'https://gitlab.acme.test/acme/widgets/-/merge_requests/8' })
@@ -363,7 +397,7 @@ describe('gitlab worker environment', () => {
       expect(readFileSync(join(workerBin(dir), 'gh'), 'utf8')).toContain('gh is unavailable in this GitLab installation')
       const config = readFileSync(workerGitConfig(dir), 'utf8')
       expect(config).toContain('[credential "https://gitlab.acme.test"]')
-      expect(config).toContain(`helper = "!'${wrapper}' auth git-credential"`)
+      expect(config).toContain(`helper = ${JSON.stringify(`!'${wrapper}' auth git-credential`)}`)
       expect(config).toContain('[url "https://gitlab.acme.test/"]')
       expect(config).toContain('insteadOf = git@gitlab.acme.test:')
       expect(gitCredentialScope(deployment)).toBe('https://gitlab.acme.test')

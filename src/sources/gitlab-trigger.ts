@@ -99,6 +99,14 @@ export const pipelineFailures = (jobs: readonly GitlabJob[]): string[] =>
   [...new Set(jobs.filter(job => job.status === 'failed' && job.allow_failure !== true).map(job => job.name))].sort()
 export const pipelineRunning = (jobs: readonly GitlabJob[]): string[] =>
   [...new Set(jobs.filter(job => PIPELINE_RUNNING.has(job.status)).map(job => job.name))].sort()
+/** Only a confirmed success clears the last failure. Other nonterminal states update the panel only. */
+export function ciFailures(pipeline: GitlabPipeline, jobs: readonly GitlabJob[]): string[] | undefined {
+  const failed = pipelineFailures(jobs)
+  if (pipeline.status === 'failed') return failed.length ? failed : ['<pipeline>']
+  if (pipeline.status === 'success' && !failed.length) return []
+  return undefined
+}
+
 /** Formats a GitLab pipeline and its jobs as trigger text; `read` names the resource or API for details. */
 export function pipelineSummary(pipeline: GitlabPipeline, jobs: readonly GitlabJob[], where: string, read: string): string {
   const failed = pipelineFailures(jobs)
@@ -106,9 +114,9 @@ export function pipelineSummary(pipeline: GitlabPipeline, jobs: readonly GitlabJ
   const names = (list: string[]) => list.slice(0, 5).join(', ') + (list.length > 5 ? `, and ${list.length - 5} more` : '')
   const at = `on ${where} at ${(pipeline.sha ?? '').slice(0, 7) || `pipeline #${pipeline.id}`}`
   const still = running.length ? `; ${running.length} still running` : ''
-  const line = failed.length ? `CI failed ${failed.length}/${jobs.length} ${at}: ${names(failed)}${still}`
-    : running.length ? `CI running ${running.length}/${jobs.length} ${at}: ${names(running)}`
-      : `CI passed ${jobs.length}/${jobs.length} ${at}`
+  const line = pipeline.status === 'failed' && failed.length ? `CI failed ${failed.length}/${jobs.length} ${at}: ${names(failed)}${still}`
+    : pipeline.status === 'success' && !failed.length ? `CI passed ${at}`
+      : `CI ${pipeline.status} ${at}${still}`
   const status = `Pipeline #${pipeline.id} is ${pipeline.status}${jobs.some(job => job.allow_failure && job.status === 'failed') ? ' (some jobs allowed to fail)' : ''}.`
   return `${line}\n${status}\nRead ${read} for every job.`
 }

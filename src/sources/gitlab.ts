@@ -1,7 +1,7 @@
 /** GitLab Source kind definition, REST API v4 polling loop over self-hosted GitLab, and Cordis plugin entry. */
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
-import { key, type Thread, type ThreadFact, type Trigger } from '../core/index.ts'
+import { type Thread, type ThreadFact, type Trigger } from '../core/index.ts'
 import { GitlabAccountsSchema } from '../deployment.ts'
 import { validItems, type Tally } from '../infra/commands.ts'
 import { sameName } from '../infra/text.ts'
@@ -9,7 +9,7 @@ import { KV } from '../kv.ts'
 import { sendGitlab, gitlabLink } from './gitlab-channel.ts'
 import { gitlabThreadContext, readGitlabConversation } from './gitlab-read.ts'
 import { SOURCE, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, GitlabItemSchema, GitlabNoteSchema, GitlabDiscussionSchema,
-  GitlabJobSchema, GitlabPipelineSchema, branchCiTrigger, mrCiTrigger, pipelineFailures, pipelineRunning, pipelineSummary,
+  GitlabJobSchema, GitlabPipelineSchema, branchCiTrigger, mrCiTrigger, pipelineFailures, pipelineRunning, ciFailures, pipelineSummary,
   type GitlabItem, type GitlabItemKind, type GitlabNote, type GitlabJob, type GitlabPipeline } from './gitlab-trigger.ts'
 import { gitlabItemPath } from './gitlab-read.ts'
 import { gitlabMrsOf, observeGitlabMr, readGitlabMr } from './gitlab-pull.ts'
@@ -244,32 +244,25 @@ function pipelineFact(pipeline: GitlabPipeline, jobs: readonly GitlabJob[]): Thr
   if (failed.length || pipeline.status === 'failed') {
     return { label: { zh: 'CI 失败', en: 'CI failed' }, value: String(failed.length || 1), problem: true }
   }
-  if (running.length || ['pending', 'running', 'created', 'preparing', 'waiting_for_resource'].includes(pipeline.status)) {
+  if (pipeline.status === 'success') return { label: 'CI', value: { zh: '通过', en: 'passed' } }
+  if (['pending', 'running', 'created', 'preparing', 'waiting_for_resource'].includes(pipeline.status)) {
     return { label: { zh: 'CI 进行中', en: 'CI running' }, value: String(running.length || 1) }
   }
-  if (pipeline.status === 'canceled' || pipeline.status === 'skipped') return { label: 'CI', value: pipeline.status }
-  return { label: 'CI', value: { zh: '通过', en: 'passed' } }
+  return { label: 'CI', value: pipeline.status }
 }
-const pipelineFingerprint = (pipeline: GitlabPipeline, jobs: readonly GitlabJob[]): string => key(JSON.stringify({
-  id: pipeline.id, status: pipeline.status, sha: pipeline.sha ?? '',
-  jobs: jobs.map(job => ({ name: job.name, status: job.status, allow_failure: job.allow_failure === true })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
-}))
 
 /** Polls the default-branch pipeline, emitting a Trigger only when the set of failing jobs changes after the initial baseline. */
 async function pollBranchPipeline(ctx: SourceContext, round: Round): Promise<void> {
   const commands = ctx.commands.withSignal(round.signal)
   const info = await commands.glabApi(z.looseObject({ default_branch: z.string() }), '')
   const branch = info.default_branch
-  const pipelines = await commands.glabPages(GitlabPipelineSchema, `pipelines?ref=${encodeURIComponent(branch)}&order_by=id&sort=desc`, round.tally)
-  const pipeline = pipelines[0]
+  const [pipeline] = await commands.glabApi(z.array(GitlabPipelineSchema),
+    `pipelines?ref=${encodeURIComponent(branch)}&order_by=id&sort=desc&per_page=1`)
   if (!pipeline) return
   const jobs = await commands.glabPages(GitlabJobSchema, `pipelines/${pipeline.id}/jobs`, round.tally)
   const previous = ctx.state.get(KV.gitlab.branchCi)
   const known = previous?.branch === branch ? previous.failures : undefined
-  const failures = pipelineFailures(jobs)
-  const running = pipelineRunning(jobs)
-  // Retain previous failures while jobs are still running so recovery is reported only once all jobs pass.
-  const now = failures.length || !running.length ? failures : known ?? []
+  const now = ciFailures(pipeline, jobs) ?? known ?? []
   let revision = previous?.revision ?? 0
   if (known && JSON.stringify(now) !== JSON.stringify(known)) {
     revision += 1
@@ -277,8 +270,8 @@ async function pollBranchPipeline(ctx: SourceContext, round: Round): Promise<voi
     const summary = pipelineSummary(pipeline, jobs, branch, `gitlab/pipelines/${pipeline.id}/jobs`)
     const url = pipeline.web_url ?? `${target.baseUrl}/${target.project}/-/pipelines/${pipeline.id}`
     await ctx.receive(branchCiTrigger(branch, pipeline, revision, summary, url))
-    ctx.threads.describe(`${SOURCE}:ci:${branch}`, { label: `CI on ${branch}`, facts: { ci: pipelineFact(pipeline, jobs) } })
   }
+  ctx.threads.describe(`${SOURCE}:ci:${branch}`, { label: `CI on ${branch}`, facts: { ci: pipelineFact(pipeline, jobs) } })
   ctx.state.set(KV.gitlab.branchCi, { branch, failures: now, revision })
 }
 
@@ -302,15 +295,16 @@ async function pollTicketMrs(ctx: SourceContext, round: Round): Promise<void> {
       const pipeline = mr.head_pipeline
       if (!pipeline) continue
       const jobs = await ctx.commands.withSignal(round.signal).glabPages(GitlabJobSchema, `pipelines/${pipeline.id}/jobs`, round.tally)
-      const fingerprint = pipelineFingerprint(pipeline, jobs)
+      ctx.threads.describe(thread, { facts: { ci: pipelineFact(pipeline, jobs) } })
       const previous = ctx.state.get(KV.gitlab.ci(number))
-      if (previous?.fingerprint === fingerprint) continue
-      const revision = previous ? previous.revision + 1 : 0
-      if (previous) {
+      const failures = ciFailures(pipeline, jobs) ?? previous?.failures ?? []
+      if (previous?.failures && JSON.stringify(previous.failures) === JSON.stringify(failures)) continue
+      const revision = (previous?.revision ?? 0) + (previous?.failures ? 1 : 0)
+      // Records from before the migration contain only a fingerprint. Rebaseline without replaying old alerts.
+      if (previous?.failures) {
         await ctx.receive(mrCiTrigger(mr, pipeline, revision, pipelineSummary(pipeline, jobs, `MR !${number}`, `gitlab/pipelines/${pipeline.id}/jobs`)))
       }
-      ctx.state.set(KV.gitlab.ci(number), { fingerprint, revision })
-      ctx.threads.describe(thread, { facts: { ci: pipelineFact(pipeline, jobs) } })
+      ctx.state.set(KV.gitlab.ci(number), { failures, revision })
     } catch (error) {
       if (stopped(ctx, round)) return
       round.failures.push(`MR !${number}: ${String(error)}`)

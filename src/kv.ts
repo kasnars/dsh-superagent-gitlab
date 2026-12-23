@@ -59,5 +59,5 @@ export const KV = {
   gitlab: { since: record<string>('gitlab-since'),
     stream: family<string, [kind: 'issue' | 'mr']>('gitlab-stream:'), thread: family<string, [thread: string]>('gitlab-thread:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('gitlab-branch-ci'),
-    ci: family<{ fingerprint: string; revision: number }, [number: number]>('gitlab-ci:') },
+    ci: family<{ failures?: string[]; revision: number }, [number: number]>('gitlab-ci:') },
 }
