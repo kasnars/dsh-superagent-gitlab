@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
-import type { Deployment } from '../deployment.ts'
+import { gitlabCliEnvironment, type Deployment } from '../deployment.ts'
 
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
@@ -91,18 +91,22 @@ export class Commands {
     const pages = z.array(z.array(z.unknown())).parse(await this.gh(['api', this.path(path), '--paginate', '--slurp']))
     return validItems(item, pages.flat(), tally)
   }
-/** Fetches all pages of a GitLab API list inside the configured project, skipping invalid items. */
+  /** Fetches all pages of a GitLab API list inside the configured project, skipping invalid items. */
   async glabPages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
-    const all: unknown[] = []
-    const separator = path.includes('?') ? '&' : '?'
-    for (let page = 1; ; page++) {
-      const raw = await this.glabRaw(`${path}${separator}per_page=100&page=${page}`)
-      const listed = z.array(z.unknown()).parse(JSON.parse(raw))
-      all.push(...listed)
-      if (listed.length < 100) break
-    }
-    return validItems(item, all, tally)
+  const all: unknown[] = []
+  const separator = path.includes('?') ? '&' : '?'
+  let previous = ''
+  for (let page = 1; page <= 100; page++) {
+    const raw = await this.glabRaw(`${path}${separator}per_page=100&page=${page}`)
+    // Some GitLab endpoints ignore pagination; an identical page means there is nothing more to read.
+    if (raw === previous) break
+    previous = raw
+    const listed = z.array(z.unknown()).parse(JSON.parse(raw))
+    all.push(...listed)
+    if (listed.length < 100) break
   }
+  return validItems(item, all, tally)
+}
   /** Calls the configured GitLab project's API through the agent's glab wrapper, validating JSON against `schema`. */
   async glabApi<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
   async glabApi(path: string, ...flags: string[]): Promise<string>
@@ -116,8 +120,10 @@ export class Commands {
     if (!target) throw new Error('The deployment has no GitLab account')
     if (/^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)) throw new Error('GitLab calls are restricted to the configured project')
     const endpoint = `projects/${target.projectId}${path ? `/${path}` : ''}`
-    // GITLAB_HOST accepts host:port (the --hostname flag rejects ports), so self-hosted instances on a custom port work.
-    return this.run(target.cli, ['api', endpoint, ...flags], undefined, { GITLAB_HOST: target.host })
+    // GITLAB_HOST names the config host without a port; the API host/port, scheme and CA travel separately so HTTP
+    // and custom-port self-hosted instances work.
+    return this.run(target.cli, ['api', endpoint, ...flags], undefined,
+      { ...gitlabCliEnvironment(target.baseUrl, target.caCert), GLAB_CHECK_UPDATE: 'false' })
   }
   private path(path: string): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)

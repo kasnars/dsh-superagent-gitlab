@@ -59,6 +59,21 @@ export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape),
   gitlab: Object.keys(GitlabAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
 
+/**
+ * Environment that tells glab which self-hosted instance, API host/port, protocol and CA to use. `GITLAB_HOST`
+ * names the configuration host (without a port); `GITLAB_API_HOST` carries host:port and `GLAB_API_PROTOCOL` the scheme,
+ * because glab rejects ports in `GITLAB_HOST` and otherwise defaults to HTTPS.
+ */
+export function gitlabCliEnvironment(baseUrl: string, caCert?: string): Record<string, string> {
+  const url = new URL(baseUrl)
+  return {
+    GITLAB_HOST: url.hostname,
+    GITLAB_API_HOST: url.host,
+    GLAB_API_PROTOCOL: url.protocol === 'http:' ? 'http' : 'https',
+    ...(caCert ? { GLAB_CA_CERT: caCert } : {}),
+  }
+}
+
 export interface GitlabAccount {
   baseUrl: string
   host: string
@@ -158,8 +173,9 @@ export async function resolveGitlabDeployment(machine: Machine, gitlab: unknown,
   let cli: string
   try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('gitlabCliMissing', { output: reason(error) }) }
   if (accounts.caCert && !isAbsolute(accounts.caCert)) throw new SetupError('gitlabCaCertInvalid', { file: accounts.caCert })
-  // GITLAB_HOST accepts host:port (the --hostname flag rejects ports), so self-hosted instances on a custom port work.
-  const api = (endpoint: string): Promise<string> => probe(['env', `GITLAB_HOST=${host}`, cli, 'api', endpoint])
+  // Use host (not host:port) as GITLAB_HOST, plus API host/protocol and CA, so glab reaches HTTP and custom-port instances.
+  const probeEnv = gitlabCliEnvironment(baseUrl, accounts.caCert)
+  const api = (endpoint: string): Promise<string> => probe(['env', ...Object.entries(probeEnv).map(([key, value]) => `${key}=${value}`), cli, 'api', endpoint])
   const text = await api('user').catch((error: unknown) => { throw new SetupError('gitlabCliSignedOut', { output: reason(error) }) })
   const user = parsed(GitlabUser, text)
   if (!user) throw new SetupError('gitlabCliNoAccount')
@@ -170,7 +186,7 @@ export async function resolveGitlabDeployment(machine: Machine, gitlab: unknown,
   if (!details) throw new SetupError('gitlabProjectUnreported', { repository: project })
   const level = Math.max(details.permissions?.project_access?.access_level ?? 0, details.permissions?.group_access?.access_level ?? 0)
   if (level < 30) throw new SetupError('gitlabProjectReadOnly', { account: user.username, repository: details.path_with_namespace })
-  const email = accounts.email || user.email || `${user.username}@users.noreply.${host}`
+  const email = accounts.email || user.email || `${user.username}@users.noreply.${url.hostname}`
   return { ...machine, provider: 'gitlab', repository: details.path_with_namespace,
     github: { cli, login: user.username, noreply: email },
     gitlab: { baseUrl, host, project: details.path_with_namespace, projectId: details.id, webUrl: details.web_url, cli, login: user.username,

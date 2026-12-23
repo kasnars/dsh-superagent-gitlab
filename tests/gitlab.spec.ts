@@ -103,7 +103,7 @@ describe('gitlab deployment selection', () => {
   it('resolves the bot identity and project through glab and derives the commit email', async () => {
     const cli = program(join(dir, 'bin', 'glab'), 'exit 0')
     const probe: Probe = async argv => {
-      expect(argv.slice(0, 4)).toEqual(['env', 'GITLAB_HOST=gitlab.acme.test', cli, 'api'])
+      expect(argv.slice(0, 6)).toEqual(['env', 'GITLAB_HOST=gitlab.acme.test', 'GITLAB_API_HOST=gitlab.acme.test', 'GLAB_API_PROTOCOL=https', cli, 'api'])
       const endpoint = argv.at(-1)!
       if (endpoint === 'user') return '{"id":7,"username":"agent-bot","email":"bot@acme.test"}'
       if (endpoint === 'projects/acme%2Fwidgets') return JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
@@ -113,10 +113,15 @@ describe('gitlab deployment selection', () => {
     const deployment = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'https://gitlab.acme.test/', project: 'acme/widgets', cli }, probe, join(dir, 'bin'))
     expect(deployment).toMatchObject({ provider: 'gitlab', repository: 'acme/widgets', github: { cli, login: 'agent-bot', noreply: 'bot@acme.test' },
       gitlab: { baseUrl: 'https://gitlab.acme.test', host: 'gitlab.acme.test', projectId: 42, login: 'agent-bot', email: 'bot@acme.test' } })
+    const customCalls: string[][] = []
     const custom = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'http://10.0.0.10:90', project: 'acme/widgets', cli, email: 'commits@acme.test' },
-      async argv => argv.at(-1) === 'user' ? '{"id":7,"username":"agent-bot"}' : JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
-        web_url: 'http://10.0.0.10:90/acme/widgets', permissions: { project_access: { access_level: 40 }, group_access: null } }), join(dir, 'bin'))
+      async argv => {
+        customCalls.push(argv)
+        return argv.at(-1) === 'user' ? '{"id":7,"username":"agent-bot"}' : JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
+          web_url: 'http://10.0.0.10:90/acme/widgets', permissions: { project_access: { access_level: 40 }, group_access: null } })
+      }, join(dir, 'bin'))
     expect(custom.gitlab).toMatchObject({ baseUrl: 'http://10.0.0.10:90', host: '10.0.0.10:90', email: 'commits@acme.test' })
+    expect(customCalls[0]!.slice(0, 6)).toEqual(['env', 'GITLAB_HOST=10.0.0.10', 'GITLAB_API_HOST=10.0.0.10:90', 'GLAB_API_PROTOCOL=http', cli, 'api'])
   })
   it('names missing setup fields and refuses invalid URLs or read-only projects', async () => {
     const cli = program(join(dir, 'bin', 'glab'), 'exit 0')
@@ -177,9 +182,21 @@ describe('gitlab polling and replies', () => {
   it('continues past 5000 notes', async () => {
     const h = host()
     let page = 0
+    let id = 1
     vi.spyOn(h.commands, 'glabRaw').mockImplementation(async () =>
-      JSON.stringify(++page <= 50 ? Array(100).fill(note()) : [note(5001)]))
+      JSON.stringify(++page <= 50 ? Array.from({ length: 100 }, () => note(id++)) : [note(5001)]))
     expect(await h.commands.glabPages(GitlabNoteSchema, 'issues/1/notes')).toHaveLength(5001)
+  })
+
+  it('stops when an endpoint ignores pagination and repeats the same page', async () => {
+    const h = host()
+    const calls: string[] = []
+    vi.spyOn(h.commands, 'glabRaw').mockImplementation(async path => {
+      calls.push(path)
+      return JSON.stringify(Array(100).fill(note()))
+    })
+    expect(await h.commands.glabPages(GitlabNoteSchema, 'merge_requests/8/discussions')).toHaveLength(100)
+    expect(calls).toHaveLength(2)
   })
 
   it('polls issues, merge requests and notes since the cursor once with stable trigger ids', async () => {
@@ -393,7 +410,12 @@ describe('gitlab worker environment', () => {
       const deployment = gitlabDeployment({ stateDir: dir, gitlab: { ...gitlabDeployment().gitlab!, cli: wrapper } })
       await writeEnvironment(deployment, [])
       expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'glab', 'lark-cli'])
-      expect(readFileSync(join(workerBin(dir), 'glab'), 'utf8')).toContain(`exec '${wrapper}'`)
+      const shim = readFileSync(join(workerBin(dir), 'glab'), 'utf8')
+      expect(shim).toContain(`exec '${wrapper}'`)
+      expect(shim).toContain("GITLAB_HOST='gitlab.acme.test'")
+      expect(shim).toContain("GITLAB_API_HOST='gitlab.acme.test'")
+      expect(shim).toContain("GLAB_API_PROTOCOL='https'")
+      expect(shim).toContain("GLAB_CHECK_UPDATE='false'")
       expect(readFileSync(join(workerBin(dir), 'gh'), 'utf8')).toContain('gh is unavailable in this GitLab installation')
       const config = readFileSync(workerGitConfig(dir), 'utf8')
       expect(config).toContain('[credential "https://gitlab.acme.test"]')
@@ -402,6 +424,16 @@ describe('gitlab worker environment', () => {
       expect(config).toContain('insteadOf = git@gitlab.acme.test:')
       expect(gitCredentialScope(deployment)).toBe('https://gitlab.acme.test')
       expect(gitCredentialScope(testDeployment())).toBe('https://github.com')
+      const custom = gitlabDeployment({ stateDir: dir, gitlab: { ...gitlabDeployment().gitlab!, baseUrl: 'http://10.0.0.10:90',
+        host: '10.0.0.10:90', caCert: '/etc/ssl/internal-ca.pem' } })
+      await writeEnvironment(custom, [])
+      const customShim = readFileSync(join(workerBin(dir), 'glab'), 'utf8')
+      expect(customShim).toContain("GITLAB_HOST='10.0.0.10'")
+      expect(customShim).toContain("GITLAB_API_HOST='10.0.0.10:90'")
+      expect(customShim).toContain("GLAB_API_PROTOCOL='http'")
+      expect(customShim).toContain("GLAB_CA_CERT='/etc/ssl/internal-ca.pem'")
+      expect(customShim).toContain("SSL_CERT_FILE='/etc/ssl/internal-ca.pem'")
+      expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('[credential "http://10.0.0.10:90"]')
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 })

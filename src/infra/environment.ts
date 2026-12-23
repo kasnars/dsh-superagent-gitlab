@@ -7,7 +7,7 @@ import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node
 import { realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import type { Deployment } from '../deployment.ts'
+import { gitlabCliEnvironment, type Deployment } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
 
@@ -52,7 +52,8 @@ export const GIT_LOCATION: readonly string[] = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT
  */
 export function agentVariables(stateDir: string): Record<string, string | undefined> {
   return {
-    GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GLAB_TOKEN: undefined, GITLAB_TOKEN: undefined, GITLAB_ACCESS_TOKEN: undefined, GITLAB_HOST: undefined,
+    GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GLAB_TOKEN: undefined, GITLAB_TOKEN: undefined, GITLAB_ACCESS_TOKEN: undefined,
+    GITLAB_HOST: undefined, GITLAB_API_HOST: undefined, GLAB_API_PROTOCOL: undefined, OAUTH_TOKEN: undefined, CI_JOB_TOKEN: undefined, GLAB_CONFIG_DIR: undefined,
     // A worker's git finds the repository from its directory, never from the host's environment.
     ...Object.fromEntries(GIT_LOCATION.map(name => [name, undefined])),
     GIT_CONFIG_GLOBAL: workerGitConfig(stateDir), GIT_CONFIG_NOSYSTEM: '1',
@@ -110,9 +111,11 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
   if (gitlab) {
-    const glabEnv = [`GITLAB_HOST=${shellQuote(gitlab.host)}`, 'export GITLAB_HOST',
-      ...(gitlab.caCert ? [`GLAB_CA_CERT=${shellQuote(gitlab.caCert)}`, `SSL_CERT_FILE=${shellQuote(gitlab.caCert)}`, 'export GLAB_CA_CERT SSL_CERT_FILE'] : [])].join('\n')
-    await shim('glab', `${glabEnv}\n${run(cli)}`)
+    const glabEnv = Object.assign(gitlabCliEnvironment(gitlab.baseUrl, gitlab.caCert), { GLAB_CHECK_UPDATE: 'false',
+      ...(gitlab.caCert ? { SSL_CERT_FILE: gitlab.caCert } : {}) })
+    const glabLines = Object.entries(glabEnv).map(([key, value]) => `${key}=${shellQuote(value)}`)
+    glabLines.push(`export ${Object.keys(glabEnv).join(' ')}`)
+    await shim('glab', `${glabLines.join('\n')}\n${run(cli)}`)
     await shim('gh', fail(`gh is unavailable in this GitLab installation; use glab, which acts as ${account}.`))
   } else await shim('gh', run(cli))
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))

@@ -35,7 +35,7 @@ const scopeOf = (meta: Record<string, unknown>): Scope | undefined =>
 export const gitlabKind: SourceKind<GitlabConfig> = {
   kind: SOURCE,
   title: { zh: 'GitLab', en: 'GitLab' },
-  description: { zh: '自建 GitLab 项目的机器人账号；轮询接收 Issue、Merge Request 和评论里 @ 它的消息，并可回复评论。', en: 'The agent\'s account on a self-hosted GitLab project; polls Issues, Merge Requests and comments that mention it, and replies in the conversation.' },
+  description: { zh: '自建 GitLab 项目的机器人账号；轮询接收 Issue、Merge Request、评论和默认分支 Pipeline 变化，可回复评论并在 MR 合并/关闭时结束工单。', en: 'The agent\'s account on a self-hosted GitLab project; polls Issues, Merge Requests, comments and default-branch pipeline changes, replies in the conversation, and ends tickets when MRs merge or close.' },
   schema: GitlabConfigSchema,
   fields: [
     { key: 'baseUrl', type: 'text', label: { zh: 'GitLab 地址', en: 'GitLab base URL' },
@@ -254,8 +254,9 @@ function pipelineFact(pipeline: GitlabPipeline, jobs: readonly GitlabJob[]): Thr
 /** Polls the default-branch pipeline, emitting a Trigger only when the set of failing jobs changes after the initial baseline. */
 async function pollBranchPipeline(ctx: SourceContext, round: Round): Promise<void> {
   const commands = ctx.commands.withSignal(round.signal)
-  const info = await commands.glabApi(z.looseObject({ default_branch: z.string() }), '')
+  const info = await commands.glabApi(z.looseObject({ default_branch: z.string().nullish() }), '')
   const branch = info.default_branch
+  if (!branch) return
   const [pipeline] = await commands.glabApi(z.array(GitlabPipelineSchema),
     `pipelines?ref=${encodeURIComponent(branch)}&order_by=id&sort=desc&per_page=1`)
   if (!pipeline) return
