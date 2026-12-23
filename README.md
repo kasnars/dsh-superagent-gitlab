@@ -8,6 +8,10 @@ dsh-superagent is a proactive coding agent for one GitHub repository (or, with t
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
+## Runtime compatibility
+
+This branch targets DeepSeek Harness **0.3.0-rc.4** with matching SDK packages. Use Node.js 22.19.x or later on the 22.x line, or Node.js 24+. The service scripts require a POSIX shell, Python 3 and tmux. For GitLab, see [the GitLab setup guide](docs/009-gitlab.md).
+
 ## Setup
 
 Setup has many steps, so an agent does it with you. Ask your coding agent:

@@ -1,8 +1,22 @@
 /** Resolves and seeds per-role default models on newly created sessions without mutating the global DSH default. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { RoleModel } from '../policy.ts'
+
+/** DSH 0.3 exposes providers through llm; a broken provider must not hide the rest. */
+export async function modelCatalog(ctx: Context) {
+  const providers = ctx.llm.listProviders()
+  const results = await Promise.allSettled(providers.map(async provider =>
+    ({ ...provider, models: await ctx.llm.listModels(provider.id) })))
+  return {
+    default: ctx.agentDefaultModel.currentSelection(),
+    groups: results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []),
+    failures: results.flatMap((result, i) => result.status === 'rejected' ? [{ provider: providers[i]!.id, error: String(result.reason) }] : []),
+  }
+}
+export type ModelCatalog = Awaited<ReturnType<typeof modelCatalog>>
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
 export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<ModelSelection> {
@@ -16,29 +30,7 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
   if (!model) return
   if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
   const selected = await resolveRoleModel(ctx, model)
-  // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
-  agent.session.append('model/selection', selected)
-  let initial = true
-  let assembled: ModelSelection | undefined
-  agent.ctx.effect(() => {
-    const disposers = [
-      agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-        const selection = initial ? selected : undefined
-        const result = await next()
-        assembled = selection
-        return selection ? { ...result, variables: { ...result.variables, provider: selection.provider, model: selection.model } } : result
-      }, { prepend: true }),
-      agent.ctx.on('agent/request', async (_payload, next) => {
-        const result = await next()
-        if (!assembled) return result
-        const { reasoningEffort: _inherited, ...rest } = result
-        return { ...rest, ...assembled }
-      }, { prepend: true }),
-      ctx.on('session/event', (session, event) => {
-        if (session === agent.session && (event.type === 'request/header' || event.type === 'model/selection')) initial = false
-      }),
-    ]
-    return () => disposers.forEach(dispose => dispose())
-  })
+  // The Agent owns this Session's durable choice. The profile default stays untouched.
+  agent.model.select(selected)
   await ctx.sessionPersistence.flush()
 }

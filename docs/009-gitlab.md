@@ -8,6 +8,8 @@ The prototype originally acts on one GitHub repository. This fork adds a self-ho
 - Maps them into Triggers on `gitlab:issue:<iid>`, `gitlab:mr:<iid>` and `gitlab:ci:<branch>` Threads and replies with idempotent notes on the originating Issue, Merge Request or diff discussion.
 - Merge Request lifecycle: merged/closed MRs end bound or source tickets through the normal Engine path, and non-GitLab conversations get an idempotent close/merge notice.
 - Pipeline CI: polls the default branch pipeline when `observeCi` is on, and polls the pipeline of each open ticket's Merge Request; emits triggers only when failing jobs change after a baseline, and shows a CI fact on the Thread.
+- Issue and MR reads maintain separate cursors. A failed request leaves that stream at its previous cursor for retry. Comment pages are read through the last page.
+- Only an explicit successful pipeline clears a recorded failure. A canceled, skipped, or pending pipeline updates the displayed state without sending a recovery notification.
 - Uses the configured `baseUrl`, project path, commit email and optional custom CA certificate.
 - The **glab** CLI wrapper runs as a dedicated bot account (Project Access Token or service account PAT). `gh` is replaced by a failing shim in GitLab installations so workers do not silently use a personal GitHub account.
 - Workers get a `glab` shim with `GITLAB_HOST`, git credentials for the GitLab host (`<wrapper> auth git-credential`), SSH-to-HTTPS rewrites, a `gitlab/…` orchestrator_read resource for conversations and pipeline jobs, and a bundled `dsh-superagent-gitlab` skill registered only on a GitLab deployment.
@@ -51,7 +53,7 @@ chmod 700 ~/.local/bin/glab-bot
    - **Commit email** (optional), **Custom CA certificate path** (optional)
    - switches for receiving new Issues, Merge Requests, comments, and default-branch Pipeline CI
 
-4. Save; saving runs the account and project-push check and restarts dsh-superagent with GitLab as the active deployment. Disable GitHub and enable GitLab in Sources if both are present; an empty GitHub configuration is ignored once any GitLab account field is filled.
+4. Save; saving runs the account and project-push check and restarts dsh-superagent with GitLab as the active deployment. Disable GitHub and enable GitLab in Sources if both are present; an enabled GitLab source with account fields takes priority. Disabling that source retains its fields and restores GitHub selection.
 
 ## Bot permissions
 
@@ -65,7 +67,7 @@ Create a dedicated bot account or Project Access Token with scope `api` + `write
 - `src/sources/gitlab.ts`, `gitlab-trigger.ts`, `gitlab-channel.ts`, `gitlab-read.ts`, `gitlab-pull.ts`: Source kind, mapping, notes/diff replies, context/resources, CI, MR lifecycle, terminal notices
 - `src/app/resources.ts`: `gitlab/…` resources for worker context
 - `src/app/prompts.ts`, `src/app/context.ts`, `src/app/sessions.ts`, `skills/dsh-superagent-gitlab/SKILL.md`: provider-neutral prompt wording and conditional GitLab skill
-- `src/app/setup.ts`: selects GitLab when any of `baseUrl`, `project`, `cli` is filled
+- `src/app/setup.ts`: selects GitLab when the source is enabled and any of `baseUrl`, `project`, `cli` is filled
 
 ## Prepare command for GitLab tickets
 

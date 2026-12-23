@@ -80,6 +80,18 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
     onChange(provider.trim() || model.trim() || effort.trim() ? { provider, model, ...effort ? { reasoningEffort: effort } : {} } : null)
   }
   const models = catalog?.groups.find(group => group.id === current.provider.trim())?.models ?? []
+  const [efforts, setEfforts] = useState<ApiResponse<'GET models/efforts'>>([])
+  const provider = current.provider.trim(), model = models.find(item => item.id === current.model.trim())?.id
+  useEffect(() => {
+    setEfforts([])
+    if (!provider || !model) return
+    let active = true
+    call('GET models/efforts', { query: { provider, model } }).then(
+      values => { if (active) setEfforts(values) },
+      () => { /* Suggestions are optional. Manual effort input remains available. */ },
+    )
+    return () => { active = false }
+  }, [call, provider, model])
   const fallback = catalog?.default
   const input = (name: keyof typeof current, label: string, placeholder: string) => <Field label={label}>
     <Input list={`${id}-${name}s`} spellCheck={false} placeholder={placeholder} value={current[name]}
@@ -97,7 +109,7 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
       value={group.id}>{group.name}</option>)}</datalist>
     <datalist id={`${id}-models`}>{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</datalist>
     <datalist id={`${id}-efforts`}>
-      {(models.find(model => model.id === current.model.trim())?.reasoning?.efforts ?? []).map(effort => <option key={effort.id}
+      {efforts.map(effort => <option key={effort.id}
         value={effort.id}>{effort.name}</option>)}
     </datalist>
   </div>

@@ -10,7 +10,7 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
+const absolute = (description: string) => s.string().pattern(process.platform === 'win32' ? /^(?:[a-z]:[\\/]|\/)/i : /^\//).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
@@ -157,7 +157,7 @@ export async function resolveGitlabDeployment(machine: Machine, gitlab: unknown,
   if (!accounts.cli) throw new SetupError('gitlabCliUnset')
   let cli: string
   try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('gitlabCliMissing', { output: reason(error) }) }
-  if (accounts.caCert && !accounts.caCert.startsWith('/')) throw new SetupError('gitlabCaCertInvalid', { file: accounts.caCert })
+  if (accounts.caCert && !isAbsolute(accounts.caCert)) throw new SetupError('gitlabCaCertInvalid', { file: accounts.caCert })
   // GITLAB_HOST accepts host:port (the --hostname flag rejects ports), so self-hosted instances on a custom port work.
   const api = (endpoint: string): Promise<string> => probe(['env', `GITLAB_HOST=${host}`, cli, 'api', endpoint])
   const text = await api('user').catch((error: unknown) => { throw new SetupError('gitlabCliSignedOut', { output: reason(error) }) })
