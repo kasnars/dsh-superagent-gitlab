@@ -56,7 +56,8 @@ export const KV = {
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
   /** GitLab Source: poll cursor, per-Thread note read cursors, default-branch pipeline baseline and per-MR pipeline fingerprints. */
-  gitlab: { since: record<string>('gitlab-since'), thread: family<string, [thread: string]>('gitlab-thread:'),
+  gitlab: { since: record<string>('gitlab-since'),
+    stream: family<string, [kind: 'issue' | 'mr']>('gitlab-stream:'), thread: family<string, [thread: string]>('gitlab-thread:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('gitlab-branch-ci'),
     ci: family<{ fingerprint: string; revision: number }, [number: number]>('gitlab-ci:') },
 }

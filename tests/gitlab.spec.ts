@@ -9,12 +9,13 @@ import { resolveGitlabDeployment } from '../src/deployment.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
+import { gitlabSelected, setupChanged } from '../src/app/setup.ts'
 import { Store } from '../src/app/store.ts'
 import { sourceContextOf, type SourceContextDeps } from '../src/app/source-context.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { KV } from '../src/kv.ts'
 import { gitlabKind, pollRound } from '../src/sources/gitlab.ts'
-import { SOURCE, gitlabChannel, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, noteUrl, branchCiTrigger, pipelineSummary } from '../src/sources/gitlab-trigger.ts'
+import { SOURCE, GitlabNoteSchema, gitlabChannel, gitlabItemTrigger, gitlabNoteTrigger, gitlabThreadKey, noteUrl, branchCiTrigger, pipelineSummary } from '../src/sources/gitlab-trigger.ts'
 import { sendGitlab, gitlabLink } from '../src/sources/gitlab-channel.ts'
 import { readGitlabConversation } from '../src/sources/gitlab-read.ts'
 import { claimGitlabMr, gitlabPullEndNotices, observeGitlabMr, readGitlabMr } from '../src/sources/gitlab-pull.ts'
@@ -143,6 +144,44 @@ describe('gitlab deployment selection', () => {
 
 describe('gitlab polling and replies', () => {
   afterEach(() => { vi.restoreAllMocks() })
+  it('switches providers when toggling GitLab without clearing credentials', () => {
+    const enabled = host().store.settings()
+    const disabled = { ...enabled, sources: { ...enabled.sources, gitlab: { ...enabled.sources.gitlab!, enabled: false } } }
+    expect(gitlabSelected(disabled)).toBe(false)
+    expect(gitlabSelected(enabled)).toBe(true)
+    expect(setupChanged(enabled, disabled)).toBe(true)
+    expect(setupChanged(disabled, enabled)).toBe(true)
+  })
+
+  it('retries a failed issue stream without rewinding successful MR reads', async () => {
+    const h = host()
+    const since = '2020-01-01T00:00:00Z'
+    h.state.set(KV.gitlab.since, since)
+    vi.spyOn(h.commands, 'withSignal').mockReturnValue(h.commands)
+    let offline = true
+    vi.spyOn(h.commands, 'glabRaw').mockImplementation(async path => {
+      if (!path.startsWith('issues?')) return '[]'
+      expect(path).toContain(encodeURIComponent(since))
+      if (offline) throw new Error('offline')
+      return JSON.stringify([issue()])
+    })
+    await expect(pollRound(h)).rejects.toThrow('offline')
+    expect(h.state.get(KV.gitlab.stream('issue'))).toBe(since)
+    expect(h.state.get(KV.gitlab.stream('mr'))).not.toBe(since)
+    offline = false
+    await pollRound(h)
+    expect(h.receive).toHaveBeenCalledTimes(1)
+    expect(h.state.get(KV.gitlab.stream('issue'))).not.toBe(since)
+  })
+
+  it('continues past 5000 notes', async () => {
+    const h = host()
+    let page = 0
+    vi.spyOn(h.commands, 'glabRaw').mockImplementation(async () =>
+      JSON.stringify(++page <= 50 ? Array(100).fill(note()) : [note(5001)]))
+    expect(await h.commands.glabPages(GitlabNoteSchema, 'issues/1/notes')).toHaveLength(5001)
+  })
+
   it('polls issues, merge requests and notes since the cursor once with stable trigger ids', async () => {
     const h = host()
     h.state.set(KV.gitlab.since, '2020-01-01T00:00:00Z')

@@ -91,11 +91,11 @@ export class Commands {
     const pages = z.array(z.array(z.unknown())).parse(await this.gh(['api', this.path(path), '--paginate', '--slurp']))
     return validItems(item, pages.flat(), tally)
   }
-/** Fetches all visible pages of a GitLab API list (up to 50 pages) inside the configured project, skipping invalid items. */
+/** Fetches all pages of a GitLab API list inside the configured project, skipping invalid items. */
   async glabPages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {
     const all: unknown[] = []
     const separator = path.includes('?') ? '&' : '?'
-    for (let page = 1; page <= 50; page++) {
+    for (let page = 1; ; page++) {
       const raw = await this.glabRaw(`${path}${separator}per_page=100&page=${page}`)
       const listed = z.array(z.unknown()).parse(JSON.parse(raw))
       all.push(...listed)

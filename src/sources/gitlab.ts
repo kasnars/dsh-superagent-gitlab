@@ -329,14 +329,21 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   if (!config) throw new Error('The GitLab Source is off')
   if (!target) throw new Error('The deployment has no GitLab account')
   const round = newRound(signal)
-  const since = ctx.state.get(KV.gitlab.since) ?? round.started
+  // Keep the first attempt's lower bound even if the initial request fails.
+  const previous = ctx.state.get(KV.gitlab.since)
+  const fallback = previous ?? round.started
+  if (!previous) ctx.state.set(KV.gitlab.since, fallback)
   let issues = 0
   let mrs = 0
   for (const [path, kind] of [['issues', 'issue'], ['merge_requests', 'mr']] as const) {
+    const stream = KV.gitlab.stream(kind)
+    const since = ctx.state.get(stream) ?? fallback
+    ctx.state.set(stream, since)
     try {
       const items = await pollStream(ctx, round, path, kind, since, target.login)
       if (kind === 'issue') issues = items.length; else mrs = items.length
       for (const item of items) await pollItem(ctx, round, item, kind, since, target.login)
+      if (!stopped(ctx, round)) ctx.state.set(stream, cursorAt(round.started))
     } catch (error) {
       if (stopped(ctx, round)) return
       round.failures.push(`${path}: ${String(error)}`)
@@ -345,7 +352,8 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
   for (const thread of ctx.threads.subscribed(SOURCE)) {
     if (stopped(ctx, round)) return
     if (round.read.has(thread.key) || !polled(ctx, thread)) continue
-    const cursor = ctx.state.get(KV.gitlab.thread(thread.key)) ?? since
+    const cursor = ctx.state.get(KV.gitlab.thread(thread.key)) ?? fallback
+    ctx.state.set(KV.gitlab.thread(thread.key), cursor)
     try { await pollThread(ctx, round, thread, cursor, target.login) }
     catch (error) {
       if (stopped(ctx, round)) return
@@ -363,8 +371,8 @@ export async function pollRound(ctx: SourceContext, signal?: AbortSignal): Promi
     catch (error) { if (!stopped(ctx, round)) round.failures.push(`default branch CI: ${String(error)}`) }
   }
   if (signal?.aborted) return
-  ctx.state.set(KV.gitlab.since, cursorAt(round.started))
   if (round.failures.length) throw new Error(`${round.failures.length} GitLab reads failed: ${round.failures.slice(0, 3).join('; ')}`)
+  ctx.state.set(KV.gitlab.since, cursorAt(round.started))
   ctx.report('gitlab', { state: 'ready', detail: `${issues} issues, ${mrs} MRs${round.tally.skipped ? `, ${round.tally.skipped} unreadable skipped` : ''}`, at: round.started })
 }
 // Re-export the parser used by tests of thread context resources.

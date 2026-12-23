@@ -15,10 +15,11 @@ export interface SetupHost {
 
 const setupFields = (settings: Settings) =>
   JSON.stringify(Object.entries(SETUP_FIELDS).map(([id, keys]) => keys.map(key => settings.sources[id]?.config[key] ?? '')))
-export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after)
-/** True when the operator has filled any account field of the GitLab Source, selecting it as the git provider. */
-const gitlabSelected = (settings: Settings): boolean => {
-  const config = settings.sources.gitlab?.config
+export const setupChanged = (before: Settings, after: Settings): boolean => setupFields(before) !== setupFields(after) || gitlabSelected(before) !== gitlabSelected(after)
+/** An enabled and configured GitLab source takes priority over GitHub. */
+export const gitlabSelected = (settings: Settings): boolean => {
+  if (!settings.sources.gitlab?.enabled) return false
+  const config = settings.sources.gitlab.config
   return !!config && ['baseUrl', 'project', 'cli'].some(key => typeof config[key] === 'string' && (config[key] as string).trim() !== '')
 }
 
@@ -65,6 +66,7 @@ export class Setup {
   /** Verify account CLIs for a modified source block before saving, ignoring setup errors belonging to other blocks. */
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
     const { machine } = this.host
+    if (block === 'source:gitlab' && !settings.sources.gitlab?.enabled) return
     const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
       : block === 'source:gitlab' ? resolveGitlabDeployment(machine, settings.sources.gitlab?.config, this.probe())
         : resolveDeployment(machine, settings.sources.github?.config, this.probe())
