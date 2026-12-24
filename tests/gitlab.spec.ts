@@ -102,8 +102,9 @@ describe('gitlab deployment selection', () => {
   afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
   it('resolves the bot identity and project through glab and derives the commit email', async () => {
     const cli = program(join(dir, 'bin', 'glab'), 'exit 0')
-    const probe: Probe = async argv => {
-      expect(argv.slice(0, 6)).toEqual(['env', 'GITLAB_HOST=gitlab.acme.test', 'GITLAB_API_HOST=gitlab.acme.test', 'GLAB_API_PROTOCOL=https', cli, 'api'])
+    const probe: Probe = async (argv, env) => {
+      expect(argv.slice(0, 2)).toEqual([cli, 'api'])
+      expect(env).toEqual({ GITLAB_HOST: 'gitlab.acme.test', GITLAB_API_HOST: 'gitlab.acme.test', GLAB_API_PROTOCOL: 'https' })
       const endpoint = argv.at(-1)!
       if (endpoint === 'user') return '{"id":7,"username":"agent-bot","email":"bot@acme.test"}'
       if (endpoint === 'projects/acme%2Fwidgets') return JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
@@ -113,15 +114,15 @@ describe('gitlab deployment selection', () => {
     const deployment = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'https://gitlab.acme.test/', project: 'acme/widgets', cli }, probe, join(dir, 'bin'))
     expect(deployment).toMatchObject({ provider: 'gitlab', repository: 'acme/widgets', github: { cli, login: 'agent-bot', noreply: 'bot@acme.test' },
       gitlab: { baseUrl: 'https://gitlab.acme.test', host: 'gitlab.acme.test', projectId: 42, login: 'agent-bot', email: 'bot@acme.test' } })
-    const customCalls: string[][] = []
+    const customCalls: { argv: string[]; env?: Record<string, string> }[] = []
     const custom = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'http://10.0.0.10:90', project: 'acme/widgets', cli, email: 'commits@acme.test' },
-      async argv => {
-        customCalls.push(argv)
+      async (argv, env) => {
+        customCalls.push({ argv, env })
         return argv.at(-1) === 'user' ? '{"id":7,"username":"agent-bot"}' : JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
           web_url: 'http://10.0.0.10:90/acme/widgets', permissions: { project_access: { access_level: 40 }, group_access: null } })
       }, join(dir, 'bin'))
     expect(custom.gitlab).toMatchObject({ baseUrl: 'http://10.0.0.10:90', host: '10.0.0.10:90', email: 'commits@acme.test' })
-    expect(customCalls[0]!.slice(0, 6)).toEqual(['env', 'GITLAB_HOST=10.0.0.10', 'GITLAB_API_HOST=10.0.0.10:90', 'GLAB_API_PROTOCOL=http', cli, 'api'])
+    expect(customCalls[0]).toMatchObject({ argv: [cli, 'api', 'user'], env: { GITLAB_HOST: '10.0.0.10', GITLAB_API_HOST: '10.0.0.10:90', GLAB_API_PROTOCOL: 'http' } })
   })
   it('names missing setup fields and refuses invalid URLs or read-only projects', async () => {
     const cli = program(join(dir, 'bin', 'glab'), 'exit 0')

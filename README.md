@@ -10,7 +10,7 @@ It is also a way of working with an agent: **take as little human attention as p
 
 ## Runtime compatibility
 
-This branch targets DeepSeek Harness **0.3.0-rc.4** with matching SDK packages. Use Node.js 22.19.x or later on the 22.x line, or Node.js 24+. The service scripts require a POSIX shell, Python 3 and tmux. For GitLab, see [the GitLab setup guide](docs/009-gitlab.md).
+This branch targets DeepSeek Harness **0.3.0-rc.4** with matching SDK packages. Use Node.js 22.19.x or later on the 22.x line, or Node.js 24+. Linux/macOS use a POSIX shell, Python 3 and tmux; native Windows uses Python 3, Windows PowerShell and .NET Framework native command shims. See [Windows setup](docs/010-windows.md) for the Windows-specific process and account configuration. For GitLab, see [the GitLab setup guide](docs/009-gitlab.md).
 
 ## Setup
 

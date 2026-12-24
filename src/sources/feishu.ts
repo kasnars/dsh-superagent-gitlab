@@ -35,6 +35,8 @@ export const feishuKind: SourceKind<FeishuConfig> = {
   description: { zh: '接收下列群和私聊中发给机器人的消息，补收群历史并轮询订阅的线程。', en: 'Receives messages to the bot in these chats and direct messages, recovers chat history and polls subscribed Threads.' },
   schema: FeishuConfigSchema,
   fields: [
+    { key: 'configDir', type: 'text', label: { zh: '机器人配置目录（Windows 必填）', en: 'Bot configuration directory (required on Windows)' },
+      hint: { zh: '已单独登录机器人账号的绝对目录；对应 LARKSUITE_CLI_CONFIG_DIR，不要使用个人账号配置。', en: 'Absolute dedicated bot directory (LARKSUITE_CLI_CONFIG_DIR); do not use your personal account.' } },
     { key: 'cli', type: 'text', label: { zh: '机器人的 lark-cli', en: 'Bot lark-cli' },
       hint: { zh: '命令名或绝对路径，指向只允许机器人身份（strict mode bot）的 lark-cli 配置；执行器以 lark-cli 调用它。保存时读取应用和机器人，然后重启 dsh-superagent。', en: 'A command name or absolute path of a lark-cli configuration that allows only the bot identity (strict mode bot); the Executor calls it as lark-cli. Saving reads the app and the bot, then restarts dsh-superagent.' } },
     { key: 'chats', type: 'rows', label: { zh: '接收的群', en: 'Chats' },

@@ -10,6 +10,7 @@ import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh
 import { gitlabCliEnvironment, type Deployment } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
+import { isWindowsShim, windowsShimSource, writeWindowsShim } from './windows-shim.ts'
 
 const MARKER = '# Written by dsh-superagent on every start; edits are lost.'
 /** Markers of files written under the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), which `dsh-superagent` owns and replaces too. */
@@ -20,7 +21,11 @@ export const workerBin = (stateDir: string): string => join(stateDir, 'worker-bi
 export const workerGitConfig = (stateDir: string): string => join(stateDir, 'worker-gitconfig')
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
 const gitQuote = (value: string): string => `"${value.replace(/[\\"]/g, char => `\\${char}`)}"`
-export const credentialHelper = (cli: string): string => `!${shellQuote(cli)} auth git-credential`
+export const credentialHelper = (cli: string): string => `!${shellQuote(process.platform === 'win32' ? cli.replaceAll('\\', '/') : cli)} auth git-credential`
+const shimName = (name: string): string => process.platform === 'win32' ? name.toLowerCase().replace(/\.exe$/i, '') + '.exe' : name
+const nativeHelper = (deployment: Pick<Deployment, 'stateDir' | 'provider' | 'github' | 'gitlab'>): string => process.platform === 'win32' || deployment.gitlab?.configDir || deployment.github.configDir
+  ? join(workerBin(deployment.stateDir), shimName(deployment.provider === 'gitlab' ? 'glab' : 'gh'))
+  : deployment.provider === 'gitlab' ? deployment.gitlab?.cli ?? '' : deployment.github.cli
 /** Credential section for the configured git host: `https://gitlab.example.com` for a self-hosted GitLab, else GitHub. */
 export function gitCredentialScope(deployment: Pick<Deployment, 'provider' | 'gitlab'>): string {
   if (deployment.provider === 'gitlab' && deployment.gitlab) {
@@ -32,10 +37,10 @@ export function gitCredentialScope(deployment: Pick<Deployment, 'provider' | 'gi
 
 export function sameDirectory(a: string, b: string): boolean {
   const real = (path: string): string => { try { return realpathSync(path) } catch { return resolve(path) } }
-  return real(a) === real(b)
+  return process.platform === 'win32' ? real(a).toLowerCase() === real(b).toLowerCase() : real(a) === real(b)
 }
 export function withoutDirectory(path: string, dir: string): string {
-  return path.split(delimiter).filter(entry => !sameDirectory(entry, dir)).join(delimiter)
+  return path.split(delimiter).filter(entry => !sameDirectory(process.platform === 'win32' ? entry.replace(/^"|"$/g, '') : entry, dir)).join(delimiter)
 }
 
 /**
@@ -69,6 +74,7 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
 /** True when a regular file starts with the dsh-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by dsh-superagent. */
 async function written(file: string): Promise<boolean> {
   if (!(await lstat(file)).isFile()) return false
+  if (process.platform === 'win32' && file.toLowerCase().endsWith('.exe')) return isWindowsShim(file)
   const head = (await readFile(file, 'utf8')).split('\n', 2)
   return [MARKER, ...LEGACY_MARKERS].some(marker => head.includes(marker))
 }
@@ -97,7 +103,13 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   for (const name of before) { const file = join(dir, name); if (!await written(file)) throw new SetupError('foreignFile', { file }) }
   // Workers may be running concurrently: write each shim to a temp file and atomically rename it so no command ever resolves past the shim directory.
   const kept = new Set<string>()
-  const shim = async (name: string, body: string): Promise<void> => {
+  const shim = async (name: string, body: string, program?: string, env: Record<string, string> = {}, message = ''): Promise<void> => {
+    if (process.platform === 'win32') {
+      const file = shimName(name)
+      await writeWindowsShim(join(dir, file), windowsShimSource(program, env, message, dir))
+      kept.add(file)
+      return
+    }
     const temporary = join(dir, `.${name}.${process.pid}.tmp`)
     await writeFile(temporary, `#!/bin/sh\n${MARKER}\n${body}\n`, { mode: 0o755 })
     await rename(temporary, join(dir, name))
@@ -110,17 +122,21 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   ].join('\n')
   const run = (program: string): string => `${withoutShims}\nexec ${shellQuote(program)} "$@"`
   const fail = (message: string): string => `echo ${shellQuote(message)} >&2\nexit 1`
+  const launch = async (name: string, program: string, env: Record<string, string> = {}) => {
+    const lines = Object.entries(env).map(([key, value]) => `${key}=${shellQuote(value)}`)
+    if (lines.length) lines.push(`export ${Object.keys(env).join(' ')}`)
+    await shim(name, [...lines, run(program)].join('\n'), program, env)
+  }
+  const block = (name: string, message: string) => shim(name, fail(message), undefined, {}, message)
   if (gitlab) {
-    const glabEnv = Object.assign(gitlabCliEnvironment(gitlab.baseUrl, gitlab.caCert), { GLAB_CHECK_UPDATE: 'false',
-      ...(gitlab.caCert ? { SSL_CERT_FILE: gitlab.caCert } : {}) })
-    const glabLines = Object.entries(glabEnv).map(([key, value]) => `${key}=${shellQuote(value)}`)
-    glabLines.push(`export ${Object.keys(glabEnv).join(' ')}`)
-    await shim('glab', `${glabLines.join('\n')}\n${run(cli)}`)
-    await shim('gh', fail(`gh is unavailable in this GitLab installation; use glab, which acts as ${account}.`))
-  } else await shim('gh', run(cli))
-  await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
-  for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
-    await shim(name, fail(`${name} is blocked in this installation; use ${gitlab ? 'glab' : 'gh'}, which acts as ${account}.`))
+    const glabEnv = { ...gitlabCliEnvironment(gitlab.baseUrl, gitlab.caCert, gitlab.configDir), GLAB_CHECK_UPDATE: 'false' }
+    await launch('glab', cli, glabEnv)
+    await block('gh', `gh is unavailable in this GitLab installation; use glab, which acts as ${account}.`)
+  } else await launch('gh', cli, github.configDir ? { GH_CONFIG_DIR: github.configDir } : {})
+  if (feishu) await launch('lark-cli', feishu.cli, feishu.configDir ? { LARKSUITE_CLI_CONFIG_DIR: feishu.configDir } : {})
+  else await block('lark-cli', 'lark-cli is unavailable: this installation has no Feishu bot.')
+  for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(process.platform === 'win32' ? name.toLowerCase().replace(/\.exe$/i, '') : name)))) {
+    await block(name, `${name} is blocked in this installation; use ${gitlab ? 'glab' : 'gh'}, which acts as ${account}.`)
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
   const gitlabRemote = gitlab?.baseUrl ?? 'https://github.com'
@@ -130,7 +146,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     // Make git refuse to commit without an explicit identity set by the worker instead of guessing from the operator's OS user.
     '[user]', '\tuseConfigOnly = true',
     '[credential]', '\thelper =',
-    `[credential "${scope}"]`, `\thelper = ${gitQuote(credentialHelper(cli))}`,
+    `[credential "${scope}"]`, `\thelper = ${gitQuote(credentialHelper(nativeHelper(deployment)))}`,
     `[url "${gitlabRemote}/"]`, `\tinsteadOf = git@${gitlabHost}:`, `\tinsteadOf = ssh://git@${gitlabHost}/`,
     ...(gitlab?.caCert ? ['[http]', `\tsslCAInfo = ${gitQuote(gitlab.caCert)}`] : []),
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
@@ -147,6 +163,11 @@ export function applyEnvironment(variables: Record<string, string | undefined>, 
   return () => { apply(previous) }
 }
 
+/** PowerShell's encoded command avoids its argument re-parsing of quotes and Unicode. */
+export function prepareArgv(command: string, platform = process.platform): string[] {
+  return platform === 'win32' ? ['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')] : ['sh', '-c', command]
+}
+
 /** Spawns a command through the DSH subprocess runtime, which strips credential-shaped environment variables. */
 export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[], cwd: string, signal: AbortSignal, env?: Record<string, string>): Promise<string> {
   const handle = subprocess.spawn({ argv, cwd, graceMs: 2000, signal, ...env ? { env } : {}, stdio: { stdin: 'ignore', stdout: { maxBytes: 1 << 20 }, stderr: { maxBytes: 1 << 16 } } })
@@ -160,11 +181,11 @@ export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[],
 /** Verifies that worker git invocations resolve the deployment's git credential helper. */
 export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 'gitlab' | 'provider' | 'stateDir'>, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
   const { stateDir } = deployment
-  const cli = deployment.provider === 'gitlab' ? deployment.gitlab?.cli ?? '' : deployment.github.cli
+  const cli = nativeHelper(deployment)
   const scope = gitCredentialScope(deployment)
   // `-z` separates fields with NUL and never quotes paths.
   const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', `credential.${scope}.helper`], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
-  if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, credentialHelper(cli), ''].join('\0')) throw new SetupError('gitTooOld')
+  if (helpers.length !== 3 || !helpers[0]?.startsWith('file:') || !sameDirectory(helpers[0].slice(5), workerGitConfig(stateDir)) || helpers[1] !== credentialHelper(cli) || helpers[2] !== '') throw new SetupError('gitTooOld')
 }
 
 /**

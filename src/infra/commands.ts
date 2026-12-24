@@ -73,7 +73,11 @@ export class Commands {
     } catch (error) { throw commandError(error, program) }
   }
   /** Runs the agent's GitHub CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
-  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(this.deployment.github.cli, args)) as T }
+  private runGithub(args: string[]): Promise<string> {
+    const { cli, configDir } = this.deployment.github
+    return configDir ? this.run(cli, args, undefined, { GH_CONFIG_DIR: configDir }) : this.run(cli, args)
+  }
+  async gh<T>(args: string[]): Promise<T> { return JSON.parse(await this.runGithub(args)) as T }
   /**
    * Calls the GitHub API on a path within the configured repository, validating JSON output when a schema is provided
    * or returning raw CLI output (such as raw files or `--include` headers) when omitted.
@@ -82,7 +86,7 @@ export class Commands {
   async api<T>(schema: z.ZodType<T>, path: string, ...flags: string[]): Promise<T>
   async api(path: string, ...flags: string[]): Promise<string>
   async api<T>(schema: z.ZodType<T> | string, ...rest: string[]): Promise<T | string> {
-    if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', this.path(schema), ...rest])
+    if (typeof schema === 'string') return this.runGithub(['api', this.path(schema), ...rest])
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
   }
@@ -123,7 +127,7 @@ export class Commands {
     // GITLAB_HOST names the config host without a port; the API host/port, scheme and CA travel separately so HTTP
     // and custom-port self-hosted instances work.
     return this.run(target.cli, ['api', endpoint, ...flags], undefined,
-      { ...gitlabCliEnvironment(target.baseUrl, target.caCert), GLAB_CHECK_UPDATE: 'false' })
+      { ...gitlabCliEnvironment(target.baseUrl, target.caCert, target.configDir), GLAB_CHECK_UPDATE: 'false' })
   }
   private path(path: string): string {
     const outside = /^\/|^[a-z]+:|(^|\/)\.\.?(\/|\?|$)/i.test(path)
@@ -137,7 +141,7 @@ export class Commands {
   async lark<T>(args: string[], cwd?: string): Promise<T> {
     const bot = this.deployment.feishu
     if (!bot) throw new Error('The Feishu Source has no working bot CLI')
-    const output = await this.run(bot.cli, [...args, '--as', 'bot', '--format', 'json'], cwd)
+    const output = await this.run(bot.cli, [...args, '--as', 'bot', '--format', 'json'], cwd, bot.configDir ? { LARKSUITE_CLI_CONFIG_DIR: bot.configDir } : undefined)
       .catch((error: unknown) => { throw membership(error) })
     const result = JSON.parse(output) as { ok: boolean; data: T; error?: { code?: number; message?: string } }
     const code = result.error?.code

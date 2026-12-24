@@ -19,9 +19,9 @@ const lark = (status: object, mode = 'bot', bot: object = { bot: { open_id: 'ou_
 const minimal = (overrides: Record<string, unknown> = {}) => ({ stateDir: join(dir, 'state'), ...overrides })
 const machine = (overrides: Partial<Machine> = {}): Machine => ({ ...machineOf(Config(minimal())), ...overrides })
 /** Runs commands like worker shells do, but locally: the stand-ins first on PATH, then the system's git. */
-const probe: Probe = async argv => {
+const probe: Probe = async (argv, overrides) => {
   // Windows does not follow the shebang of these temporary shell fixtures.
-  const env: NodeJS.ProcessEnv = { PATH: path, HOME: dir }
+  const env: NodeJS.ProcessEnv = { PATH: path, HOME: dir, ...overrides }
   const command = [...argv]
   if (process.platform === 'win32') {
     if (command[0] === 'env') {

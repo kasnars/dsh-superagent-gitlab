@@ -18,6 +18,8 @@ The prototype originally acts on one GitHub repository. This fork adds a self-ho
 
 ## Enable and configure
 
+For native Windows, use `docs/010-windows.md` instead of the shell wrapper and prepare examples below.
+
 1. Install `glab`, authenticate a dedicated bot account against your instance and wrap it with an isolated config directory:
 
 ```sh

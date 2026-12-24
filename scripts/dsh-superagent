@@ -7,9 +7,12 @@ and 3 when it runs and waits for setup. A restart fixes neither 2 nor 3: they ne
 """
 
 import argparse
-import fcntl
-import json
 import os
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
+import json
 from pathlib import Path
 import re
 import shlex
@@ -20,6 +23,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+WINDOWS = os.name == 'nt'
 
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACTS = ROOT / '.artifacts'
@@ -54,8 +59,85 @@ def serves(args, profile):
     return matched and 'plugin' not in words
 
 
+def windows_argv(command):
+    """Use Windows' actual command-line parser, not whitespace splitting."""
+    import ctypes
+    from ctypes import wintypes
+    parser = ctypes.windll.shell32.CommandLineToArgvW
+    parser.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parser.restype = ctypes.POINTER(wintypes.LPWSTR)
+    free = ctypes.windll.kernel32.LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    n = ctypes.c_int()
+    argv = parser(command, ctypes.byref(n))
+    if not argv:
+        return []
+    try:
+        return [argv[i] for i in range(n.value)]
+    finally:
+        free(argv)
+
+
+def windows_processes():
+    command = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name = 'node.exe' OR Name = 'dsh.exe'\" | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+    result = subprocess.run(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
+                            check=True, capture_output=True, text=True, encoding='utf-8', errors='replace')
+    rows = json.loads(result.stdout.lstrip('\ufeff').strip() or '[]')
+    for row in rows if isinstance(rows, list) else [rows]:
+        args = windows_argv(row.get('CommandLine') or '')
+        name = row['Name'].lower().rsplit('.', 1)[0]
+        # Don't mistake arbitrary node programs naming a --profile for DSH.
+        if name == 'node' and not any(re.search(r'(?i)[\\/]@deepseek-ai[\\/]dsh[\\/]lib[\\/]bin\.js$', word) for word in args[1:2]):
+            continue
+        yield int(row['ProcessId']), name, args
+
+
+def windows_launch_command():
+    dsh = shutil.which('dsh')
+    if not dsh:
+        raise RuntimeError('dsh must be on PATH.')
+    if Path(dsh).suffix.lower() == '.exe':
+        return [dsh]
+    # npm's dsh.cmd shim points to this package-declared entrypoint. Do not
+    # invoke cmd.exe: launch node and the actual JS file without a shell.
+    entry = Path(dsh).parent / 'node_modules' / '@deepseek-ai' / 'dsh' / 'lib' / 'bin.js'
+    node = shutil.which('node.exe')
+    if not node or not entry.is_file():
+        raise RuntimeError('Install DSH using npm install -g @deepseek-ai/dsh@0.3.0-rc.4 and ensure node.exe is on PATH.')
+    return [node, str(entry.resolve())]
+
+
+def windows_supervise(profile, log, command):
+    """Runs in its own hidden console so CTRL_C_EVENT reaches only this service's console."""
+    import ctypes
+    request = control(profile) / 'shutdown.request'
+    child = None
+    with open(log, 'ab', buffering=0) as output:
+        child = subprocess.Popen(command, cwd=ROOT, stdout=output, stderr=output, stdin=subprocess.DEVNULL)
+        (control(profile) / 'service.pid').write_text(str(child.pid) + '\n')
+        (control(profile) / 'supervised.pid').write_text(str(child.pid) + '\n')
+        # Install after launch so the DSH child does not inherit CTRL+C ignored.
+        signal.signal(signal.SIGINT, lambda *_: None)
+        while child.poll() is None:
+            try:
+                should_stop = request.read_text().strip() == str(child.pid)
+            except OSError:
+                should_stop = False
+            if should_stop:
+                if not ctypes.windll.kernel32.GenerateConsoleCtrlEvent(0, 0):
+                    print('Could not signal DSH console', file=sys.stderr)
+                request.unlink(missing_ok=True)
+            time.sleep(0.25)
+        (control(profile) / 'supervised.pid').unlink(missing_ok=True)
+        return child.returncode
+
+
 def ps(*options, check=False):
     """Yield `(pid, comm, args)` tuples from `ps`; arguments are split on whitespace, so paths with spaces become several words and only `--profile` and subcommands are inspected."""
+    if WINDOWS:
+        wanted = int(options[1]) if options and options[0] == '-p' else None
+        yield from (row for row in windows_processes() if wanted is None or row[0] == wanted)
+        return
     result = subprocess.run(['ps', '-ww', *options, '-o', 'pid=,ucomm=,args='], check=check, capture_output=True, text=True)
     for line in result.stdout.splitlines():
         parts = line.split(None, 2)
@@ -138,7 +220,17 @@ def stop(args, intentional=True):
     if intentional:
         (control(args.profile) / 'manually-stopped').write_text(time.strftime('%Y-%m-%dT%H:%M:%S%z') + '\n')
     for pid in pids:
-        os.kill(pid, signal.SIGINT)
+        if WINDOWS:
+            # Only ask the isolated supervisor to signal its own DSH child.
+            try:
+                recorded = int((control(args.profile) / 'supervised.pid').read_text())
+            except (OSError, ValueError):
+                recorded = None
+            if recorded != pid:
+                raise RuntimeError('DSH was started outside this controller; stop it in its original console.')
+            (control(args.profile) / 'shutdown.request').write_text(str(pid))
+        else:
+            os.kill(pid, signal.SIGINT)
     deadline = time.monotonic() + args.stop_timeout
     while any(running(pid, args.profile) for pid in pids):
         if time.monotonic() >= deadline:
@@ -162,26 +254,35 @@ def start(args):
     if len(pids) > 1:
         raise RuntimeError('Multiple dsh-superagent processes found; refusing to start another.')
     if not pids:
-        dsh = shutil.which('dsh')
-        if not dsh or not shutil.which('tmux'):
-            raise RuntimeError('Both dsh and tmux must be on PATH.')
-        exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session],
-                                capture_output=True).returncode == 0
-        if state(args.url) is not None:
+        if WINDOWS and state(args.url) is not None:
             raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
         stamp = time.strftime('%Y%m%d-%H%M%S')
         log = ARTIFACTS / f'dsh-superagent-{args.profile}-{stamp}-{os.getpid()}.log'
         log.touch()
         prune_logs(args.profile)
-        # `exec` replaces the shell so the pane PID printed by tmux is the DSH service process itself.
-        command = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
-                   + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
-        # Reuse an existing tmux session without disturbing other windows.
-        target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
-        pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
-                              check=True, capture_output=True, text=True).stdout.strip()
-        if pane.isdigit():
-            (control(args.profile) / 'service.pid').write_text(pane + '\n')
+        if WINDOWS:
+            (control(args.profile) / 'shutdown.request').unlink(missing_ok=True)
+            command = windows_launch_command() + ['--profile', args.profile, '--no-open']
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), '--windows-supervisor', args.profile, str(log), *command],
+                             cwd=ROOT, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            dsh = shutil.which('dsh')
+            if not dsh or not shutil.which('tmux'):
+                raise RuntimeError('Both dsh and tmux must be on PATH.')
+            exists = subprocess.run(['tmux', 'has-session', '-t', '=' + session], capture_output=True).returncode == 0
+            if state(args.url) is not None:
+                raise RuntimeError('An existing orchestrator answers at this URL; refusing duplicate startup.')
+            command = ('umask 077; exec ' + shlex.join([dsh, '--profile', args.profile, '--no-open'])
+                       + ' >> ' + shlex.quote(str(log)) + ' 2>&1')
+            target = ['new-window', '-t', '=' + session + ':'] if exists else ['new-session', '-s', session]
+            pane = subprocess.run(['tmux', *target, '-d', '-P', '-F', '#{pane_pid}', '-n', 'server', '-c', str(ROOT), command],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+            if pane.isdigit():
+                (control(args.profile) / 'service.pid').write_text(pane + '\n')
         print('Log: ' + str(log), flush=True)
     else:
         (control(args.profile) / 'service.pid').write_text(f'{pids[0]}\n')
@@ -224,10 +325,16 @@ def main():
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', args.profile):
         parser.error('--profile must be a DSH profile name')
     os.umask(0o077)
-    with (control(args.profile) / 'operation.lock').open('a') as lock:
+    with (control(args.profile) / 'operation.lock').open('a+b') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if WINDOWS:
+                if lock.tell() == 0:
+                    lock.write(b'0'); lock.flush()
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
             raise RuntimeError('Another dsh-superagent control operation is in progress.') from None
         if args.respect_stop and args.action in ('start', 'restart') and stopped(args.profile):
             print('Intentional stop is active; automatic recovery skipped.')
@@ -244,6 +351,8 @@ def main():
 
 if __name__ == '__main__':
     try:
+        if WINDOWS and len(sys.argv) > 5 and sys.argv[1] == '--windows-supervisor':
+            sys.exit(windows_supervise(sys.argv[2], sys.argv[3], sys.argv[4:]))
         sys.exit(main())
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(str(error), file=sys.stderr)

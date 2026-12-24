@@ -80,7 +80,7 @@ dsh superagent --from-default-profile web --dump-config > /dev/null
 dsh plugin --profile superagent add "link:$PWD"
 ```
 
-This branch targets DSH `0.3.0-rc.4` exactly. Check `dsh --version` before installing the bundle. Keep the CLI, host, and DSH packages on the same release. Use a separate environment for an existing 0.2.x deployment. The service script and worker shims require a POSIX environment.
+This branch targets DSH `0.3.0-rc.4` exactly. Check `dsh --version` before installing the bundle. Keep the CLI, host, and DSH packages on the same release. Use a separate environment for an existing 0.2.x deployment. The commands on this page use a POSIX environment. For native Windows, see `docs/010-windows.md`.
 
 The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The fifth installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
 

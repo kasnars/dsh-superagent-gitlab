@@ -42,6 +42,8 @@ export const gitlabKind: SourceKind<GitlabConfig> = {
       hint: { zh: '自建实例根地址，如 https://gitlab.example.com 或 http://10.0.0.10:90（不要带路径）。', en: 'Root URL of the self-hosted instance, such as https://gitlab.example.com or http://10.0.0.10:90 (without a path).' } },
     { key: 'project', type: 'text', pattern: '[A-Za-z0-9_./-]+', label: { zh: '监听的项目', en: 'Project' },
       hint: { zh: '项目路径 group/project 或 group/subgroup/project；保存时检查机器人账号能否读取并推送。', en: 'Project path group/project or group/subgroup/project; saving checks that the bot account can read and push.' } },
+    { key: 'configDir', type: 'text', label: { zh: '机器人配置目录（Windows 必填）', en: 'Bot configuration directory (required on Windows)' },
+      hint: { zh: '已单独登录机器人账号的绝对目录；对应 GLAB_CONFIG_DIR，不要使用个人账号配置。', en: 'Absolute dedicated bot directory (GLAB_CONFIG_DIR); do not use your personal account.' } },
     { key: 'cli', type: 'text', label: { zh: '智能体的 GitLab CLI', en: 'Agent GitLab CLI' },
       hint: { zh: '通常是设置 GLAB_CONFIG_DIR 并以机器人账号登录的 glab 包装脚本。', en: 'Usually a glab wrapper setting GLAB_CONFIG_DIR and signed in to the bot account.' } },
     { key: 'email', type: 'text', advanced: true, label: { zh: '提交邮箱（可选）', en: 'Commit email (optional)' },

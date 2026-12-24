@@ -10,7 +10,7 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
 import { SetupError } from './setup.ts'
 
 const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
-const absolute = (description: string) => s.string().pattern(process.platform === 'win32' ? /^(?:[a-z]:[\\/]|\/)/i : /^\//).description(`${description} Absolute path.`)
+const absolute = (description: string) => s.string().pattern(process.platform === 'win32' ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i : /^\//).description(`${description} Absolute path.`)
 /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
 export const Config = s.object({
   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
@@ -45,6 +45,7 @@ export function machineOf(config: DeploymentConfig): Machine {
 export const GithubAccountsSchema = z.object({
   repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
   cli: z.string().trim().default(''),
+  configDir: z.string().trim().default(''),
 })
 /** Configuration fields of the GitLab Source that setup reads (self-hosted instances are addressed by baseUrl). */
 export const GitlabAccountsSchema = z.object({
@@ -53,8 +54,9 @@ export const GitlabAccountsSchema = z.object({
   cli: z.string().trim().default(''),
   email: z.string().trim().default(''),
   caCert: z.string().trim().default(''),
+  configDir: z.string().trim().default(''),
 })
-export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
+export const FeishuBotSchema = z.object({ cli: z.string().trim().default(''), configDir: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
 export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape),
   gitlab: Object.keys(GitlabAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
@@ -64,13 +66,14 @@ export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { githu
  * names the configuration host (without a port); `GITLAB_API_HOST` carries host:port and `GLAB_API_PROTOCOL` the scheme,
  * because glab rejects ports in `GITLAB_HOST` and otherwise defaults to HTTPS.
  */
-export function gitlabCliEnvironment(baseUrl: string, caCert?: string): Record<string, string> {
+export function gitlabCliEnvironment(baseUrl: string, caCert?: string, configDir?: string): Record<string, string> {
   const url = new URL(baseUrl)
   return {
     GITLAB_HOST: url.hostname,
     GITLAB_API_HOST: url.host,
     GLAB_API_PROTOCOL: url.protocol === 'http:' ? 'http' : 'https',
-    ...(caCert ? { GLAB_CA_CERT: caCert } : {}),
+    ...(caCert ? { GLAB_CA_CERT: caCert, SSL_CERT_FILE: caCert } : {}),
+    ...(configDir ? { GLAB_CONFIG_DIR: configDir } : {}),
   }
 }
 
@@ -85,21 +88,27 @@ export interface GitlabAccount {
   email: string
   noreply: string
   caCert?: string
+  configDir?: string
 }
 export interface Deployment extends Machine {
   /** The git host this deployment acts on; GitHub when omitted for backwards compatibility. */
   provider?: 'github' | 'gitlab'
   repository: string
-  github: { cli: string; login: string; noreply: string }
+  github: { cli: string; login: string; noreply: string; configDir?: string }
   gitlab?: GitlabAccount
   feishu?: FeishuBot
 }
-export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
+export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string; configDir?: string }
 
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */
 export function executable(name: string, path: string, exclude?: string): string {
-  if (name.includes('/') && !isAbsolute(name)) throw new Error(`${name} must be a command name or an absolute path`)
-  const candidates = isAbsolute(name) ? [name] : path.split(delimiter).filter(dir => isAbsolute(dir) && !(exclude && sameDirectory(dir, exclude))).map(dir => join(dir, name))
+  const windows = process.platform === 'win32'
+  if ((name.includes('/') || (windows && name.includes('\\'))) && !isAbsolute(name)) throw new Error(`${name} must be a command name or an absolute path`)
+  // Only native .exe/.com binaries on Windows. execFile cannot safely launch arbitrary
+  // .cmd/.bat wrappers with untrusted API arguments. A bot config directory replaces those wrappers.
+  const names = windows && !/\.(exe|com)$/i.test(name) ? [name + '.exe', name + '.com'] : [name]
+  const candidates = isAbsolute(name) ? names : path.split(delimiter).map(dir => windows ? dir.replace(/^"|"$/g, '') : dir)
+    .filter(dir => isAbsolute(dir) && !(exclude && sameDirectory(dir, exclude))).flatMap(dir => names.map(base => join(dir, base)))
   for (const candidate of candidates) {
     try { if (statSync(candidate).isFile()) { accessSync(candidate, constants.X_OK); return candidate } }
     catch { /* Not an executable file here; try the next PATH directory. */ }
@@ -107,11 +116,19 @@ export function executable(name: string, path: string, exclude?: string): string
   throw new Error(`${name} is not an executable file${isAbsolute(name) ? '' : ' on PATH'}`)
 }
 
-export type Probe = (argv: string[]) => Promise<string>
+function accountConfigDir(value: string, code: 'agentCliMissing' | 'gitlabCliMissing' | 'feishuCliFailed'): string | undefined {
+  if (!value && process.platform !== 'win32') return undefined
+  if (!value || !isAbsolute(value) || (process.platform === 'win32' && !/^(?:[a-z]:[\\/]|[\\/]{2})/i.test(value))) {
+    throw new SetupError(code, { output: 'Set the absolute dedicated bot configuration directory (required on native Windows).' })
+  }
+  return value
+}
+
+export type Probe = (argv: string[], env?: Record<string, string>) => Promise<string>
 /** Run startup checks through DSH's worker subprocess service with worker shims removed from PATH so a `gh` wrapper script reaches the real binary. */
 export function workerProbe(subprocess: SubprocessRuntime, stateDir: string, cwd: string, signal: AbortSignal): Probe {
   const path = withoutDirectory(process.env.PATH ?? '', workerBin(stateDir))
-  return argv => runAsWorker(subprocess, ['env', `PATH=${path}`, ...argv], cwd, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+  return (argv, env) => runAsWorker(subprocess, argv, cwd, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), { ...env, PATH: path })
 }
 
 const GithubUser = z.object({ login: z.string().regex(/^[A-Za-z0-9-]+$/), id: z.number().int().positive() })
@@ -131,17 +148,19 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   if (!accounts.cli) throw new SetupError('agentCliUnset')
   let cli: string
   try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('agentCliMissing', { output: reason(error) }) }
-  const text = await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('agentCliSignedOut', { output: reason(error) }) })
+  const configDir = accountConfigDir(accounts.configDir, 'agentCliMissing')
+  const env = configDir ? { GH_CONFIG_DIR: configDir } : undefined
+  const text = await probe([cli, 'api', 'user'], env).catch((error: unknown) => { throw new SetupError('agentCliSignedOut', { output: reason(error) }) })
   const agent = parsed(GithubUser, text)
   if (!agent) throw new SetupError('agentCliNoAccount')
   // Use the canonical repository name returned by GitHub so renamed repositories match incoming notifications.
-  const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}']).catch((error: unknown) => {
+  const access = parsed(RepositoryAccess, await probe([cli, 'api', `repos/${remote}`, '--jq', '{name: .full_name, push: .permissions.push}'], env).catch((error: unknown) => {
     throw new SetupError('repositoryUnreadable', { account: agent.login, repository: remote, output: reason(error) })
   }))
   if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
   const repository = access.name
   if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` }, provider: 'github' as const }
+  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com`, ...configDir ? { configDir } : {} }, provider: 'github' as const }
 }
 
 const GitlabUser = z.object({ id: z.number().int().positive(), username: z.string().regex(/^[A-Za-z0-9_.-]+$/), email: z.string().nullish() })
@@ -174,8 +193,9 @@ export async function resolveGitlabDeployment(machine: Machine, gitlab: unknown,
   try { cli = executable(accounts.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('gitlabCliMissing', { output: reason(error) }) }
   if (accounts.caCert && !isAbsolute(accounts.caCert)) throw new SetupError('gitlabCaCertInvalid', { file: accounts.caCert })
   // Use host (not host:port) as GITLAB_HOST, plus API host/protocol and CA, so glab reaches HTTP and custom-port instances.
-  const probeEnv = gitlabCliEnvironment(baseUrl, accounts.caCert)
-  const api = (endpoint: string): Promise<string> => probe(['env', ...Object.entries(probeEnv).map(([key, value]) => `${key}=${value}`), cli, 'api', endpoint])
+  const configDir = accountConfigDir(accounts.configDir, 'gitlabCliMissing')
+  const probeEnv = gitlabCliEnvironment(baseUrl, accounts.caCert, configDir)
+  const api = (endpoint: string): Promise<string> => probe([cli, 'api', endpoint], probeEnv)
   const text = await api('user').catch((error: unknown) => { throw new SetupError('gitlabCliSignedOut', { output: reason(error) }) })
   const user = parsed(GitlabUser, text)
   if (!user) throw new SetupError('gitlabCliNoAccount')
@@ -190,7 +210,7 @@ export async function resolveGitlabDeployment(machine: Machine, gitlab: unknown,
   return { ...machine, provider: 'gitlab', repository: details.path_with_namespace,
     github: { cli, login: user.username, noreply: email },
     gitlab: { baseUrl, host, project: details.path_with_namespace, projectId: details.id, webUrl: details.web_url, cli, login: user.username,
-      email, noreply: email, ...accounts.caCert ? { caCert: accounts.caCert } : {} } }
+      email, noreply: email, ...accounts.caCert ? { caCert: accounts.caCert } : {}, ...configDir ? { configDir } : {} } }
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })
@@ -200,12 +220,13 @@ const BotInfo = z.object({ bot: z.object({ open_id: z.string().regex(/^ou_[A-Za-
  * Workers invoke this CLI as `lark-cli`, so a CLI that also permits a user identity would let workers act as that user.
  */
 export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<FeishuBot | undefined> {
-  const { cli: name } = FeishuBotSchema.parse(feishu ?? {})
+  const { cli: name, configDir: requestedConfig } = FeishuBotSchema.parse(feishu ?? {})
   if (!name) return undefined
   const fail = (error: unknown): never => { throw error instanceof SetupError ? error : new SetupError('feishuCliFailed', { output: reason(error) }) }
   let cli = ''
   try { cli = executable(name, path, workerBin(machine.stateDir)) } catch (error) { fail(error) }
-  const run = (...args: string[]): Promise<string> => probe(['env', 'LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1', 'LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1', cli, ...args]).catch(fail)
+  const configDir = accountConfigDir(requestedConfig, 'feishuCliFailed')
+  const run = (...args: string[]): Promise<string> => probe([cli, ...args], { LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1', ...configDir ? { LARKSUITE_CLI_CONFIG_DIR: configDir } : {} }).catch(fail)
   const text = await run('auth', 'status')
   const status = parsed(AuthStatus, text.slice(text.indexOf('{')))
   if (!status) return fail(new SetupError('feishuNoApp'))
@@ -215,5 +236,5 @@ export async function resolveFeishuBot(machine: Machine, feishu: unknown, probe:
   // `--format json` unwraps only `data`, whereas this endpoint returns the payload under `bot`.
   const info = parsed(BotInfo, (await run('api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot', '--format', 'ndjson')).split('\n')[0] ?? '')
   if (!info) return fail(new SetupError('feishuNoBot'))
-  return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name }
+  return { cli, appId: status.appId, brand: status.brand, botId: info.bot.open_id, name: info.bot.app_name, ...configDir ? { configDir } : {} }
 }
