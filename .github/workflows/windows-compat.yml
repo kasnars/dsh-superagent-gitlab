@@ -20,5 +20,5 @@ jobs:
           python-version: '3.12'
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm exec vitest run tests/windows.spec.ts
+      - run: pnpm test --reporter=verbose
       - run: pnpm build
