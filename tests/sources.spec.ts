@@ -1,3 +1,4 @@
+import { windows, nativeFixture } from './fixtures/platform.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, key, type Assessor, type Executor, type Thread, type Ticket, type Trigger } from '../src/core/index.ts'
 import { backfillChat, consumerRetry, feishuKind, feishuTriggerId, feishuRef, feishuTime, feishuTrigger, historyEvent }
@@ -1044,6 +1045,22 @@ describe('feishu event consumer', () => {
    * and `flaky` exits after its first ready. It records each run and the PID of the latest.
    */
   function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late' | 'late-ready'): string {
+    if (windows) return nativeFixture(join(dir, 'lark-bot.exe'), `using System; using System.IO; using System.Threading; using System.Diagnostics;
+class FakeBot { static int Main(string[] args) {
+  if (args.Length == 0 || args[0] != "event") { Console.WriteLine(${JSON.stringify('{"ok":true,"data":{}}')}); return 0; }
+  var dir = ${JSON.stringify(dir)};
+  var runs = Path.Combine(dir, "runs"); var n = File.Exists(runs) ? Int32.Parse(File.ReadAllText(runs)) + 1 : 1;
+  File.WriteAllText(runs, n.ToString()); File.WriteAllText(Path.Combine(dir, "pid"), Process.GetCurrentProcess().Id.ToString());
+  string mode = "${mode}";
+  if (mode == "late-ready") { Console.Write(File.ReadAllText(Path.Combine(dir, "events"))); Thread.Sleep(1000); }
+  if (mode != "never") Console.Error.WriteLine("[event] ready");
+  if (mode == "warn") Console.Error.WriteLine("WARN the connection was reset");
+  if (mode == "flaky" && n == 1) return 1;
+  if (mode == "late") Thread.Sleep(1000);
+  if (mode == "events" || mode == "late") Console.Write(File.ReadAllText(Path.Combine(dir, "events")));
+  if (mode == "events" || mode == "late" || mode == "late-ready") File.WriteAllText(Path.Combine(dir, "printed"), "");
+  Thread.Sleep(60000); return 0;
+} }`)
     const path = join(dir, 'lark-bot')
     writeFileSync(path, `#!/bin/sh
   [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }

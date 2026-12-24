@@ -1,3 +1,6 @@
+import { execFileSync } from 'node:child_process'
+import { isWindowsShim } from '../src/infra/windows-shim.ts'
+import { windows, exeName, botConfig, fixtureCredential, nativeFixture } from './fixtures/platform.ts'
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -97,25 +100,25 @@ describe('gitlab trigger mapping', () => {
 
 describe('gitlab deployment selection', () => {
   let dir: string
-  const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
+  const program = (path: string, body: string): string => { path = windows ? path + '.exe' : path; writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'gitlab-deploy-')); mkdirSync(join(dir, 'bin')) })
   afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
   it('resolves the bot identity and project through glab and derives the commit email', async () => {
     const cli = program(join(dir, 'bin', 'glab'), 'exit 0')
     const probe: Probe = async (argv, env) => {
       expect(argv.slice(0, 2)).toEqual([cli, 'api'])
-      expect(env).toEqual({ GITLAB_HOST: 'gitlab.acme.test', GITLAB_API_HOST: 'gitlab.acme.test', GLAB_API_PROTOCOL: 'https' })
+      expect(env).toEqual({ GITLAB_HOST: 'gitlab.acme.test', GITLAB_API_HOST: 'gitlab.acme.test', GLAB_API_PROTOCOL: 'https', ...windows ? { GLAB_CONFIG_DIR: botConfig(dir).configDir } : {} })
       const endpoint = argv.at(-1)!
       if (endpoint === 'user') return '{"id":7,"username":"agent-bot","email":"bot@acme.test"}'
       if (endpoint === 'projects/acme%2Fwidgets') return JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
         web_url: 'https://gitlab.acme.test/acme/widgets', permissions: { project_access: { access_level: 30 }, group_access: null } })
       throw new Error('unexpected endpoint ' + endpoint)
     }
-    const deployment = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'https://gitlab.acme.test/', project: 'acme/widgets', cli }, probe, join(dir, 'bin'))
+    const deployment = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'https://gitlab.acme.test/', project: 'acme/widgets', cli, ...botConfig(dir) }, probe, join(dir, 'bin'))
     expect(deployment).toMatchObject({ provider: 'gitlab', repository: 'acme/widgets', github: { cli, login: 'agent-bot', noreply: 'bot@acme.test' },
       gitlab: { baseUrl: 'https://gitlab.acme.test', host: 'gitlab.acme.test', projectId: 42, login: 'agent-bot', email: 'bot@acme.test' } })
     const customCalls: { argv: string[]; env?: Record<string, string> }[] = []
-    const custom = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'http://10.0.0.10:90', project: 'acme/widgets', cli, email: 'commits@acme.test' },
+    const custom = await resolveGitlabDeployment(testMachine({ stateDir: dir }), { baseUrl: 'http://10.0.0.10:90', project: 'acme/widgets', cli, ...botConfig(dir), email: 'commits@acme.test' },
       async (argv, env) => {
         customCalls.push({ argv, env })
         return argv.at(-1) === 'user' ? '{"id":7,"username":"agent-bot"}' : JSON.stringify({ id: 42, path_with_namespace: 'acme/widgets',
@@ -127,7 +130,7 @@ describe('gitlab deployment selection', () => {
   it('names missing setup fields and refuses invalid URLs or read-only projects', async () => {
     const cli = program(join(dir, 'bin', 'glab'), 'exit 0')
     const fail = (code: string, gitlab: Record<string, unknown>, probe: Probe = async () => '{}') =>
-      expect(resolveGitlabDeployment(testMachine({ stateDir: dir }), gitlab, probe, join(dir, 'bin'))).rejects.toEqual(expect.objectContaining({ place: 'gitlab', code }))
+      expect(resolveGitlabDeployment(testMachine({ stateDir: dir }), { ...botConfig(dir), ...gitlab }, probe, join(dir, 'bin'))).rejects.toEqual(expect.objectContaining({ place: 'gitlab', code }))
     await fail('gitlabUrlUnset', { project: 'acme/widgets', cli })
     await fail('gitlabUrlInvalid', { baseUrl: 'gitlab.acme.test/foo', project: 'acme/widgets', cli })
     await fail('gitlabUrlInvalid', { baseUrl: 'https://gitlab.acme.test/sub', project: 'acme/widgets', cli })
@@ -406,35 +409,47 @@ describe('gitlab worker environment', () => {
   it('injects a glab shim and git credentials for the configured host while keeping the GitHub layout unchanged', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gitlab-env-'))
     try {
-      const wrapper = join(dir, 'glab-bot')
-      writeFileSync(wrapper, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+      const wrapper = join(dir, exeName('glab-bot'))
+      if (windows) nativeFixture(wrapper, 'using System; class Fixture { static int Main(string[] args) { foreach (string name in args) Console.WriteLine(Environment.GetEnvironmentVariable(name)); return 0; } }')
+      else writeFileSync(wrapper, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
       const deployment = gitlabDeployment({ stateDir: dir, gitlab: { ...gitlabDeployment().gitlab!, cli: wrapper } })
       await writeEnvironment(deployment, [])
-      expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'glab', 'lark-cli'])
-      const shim = readFileSync(join(workerBin(dir), 'glab'), 'utf8')
+      expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'glab', 'lark-cli'].map(exeName))
+      const shim = readFileSync(join(workerBin(dir), exeName('glab')), windows ? 'utf16le' : 'utf8')
+      if (!windows) {
       expect(shim).toContain(`exec '${wrapper}'`)
       expect(shim).toContain("GITLAB_HOST='gitlab.acme.test'")
       expect(shim).toContain("GITLAB_API_HOST='gitlab.acme.test'")
       expect(shim).toContain("GLAB_API_PROTOCOL='https'")
       expect(shim).toContain("GLAB_CHECK_UPDATE='false'")
       expect(readFileSync(join(workerBin(dir), 'gh'), 'utf8')).toContain('gh is unavailable in this GitLab installation')
+      } else {
+        for (const name of ['gh', 'glab', 'lark-cli']) expect(await isWindowsShim(join(workerBin(dir), exeName(name)))).toBe(true)
+        const values = execFileSync(join(workerBin(dir), 'glab.exe'), ['GITLAB_HOST', 'GITLAB_API_HOST', 'GLAB_API_PROTOCOL', 'GLAB_CHECK_UPDATE'], { encoding: 'utf8' })
+        expect(values.trim().split(/\r?\n/)).toEqual(['gitlab.acme.test', 'gitlab.acme.test', 'https', 'false'])
+      }
       const config = readFileSync(workerGitConfig(dir), 'utf8')
       expect(config).toContain('[credential "https://gitlab.acme.test"]')
-      expect(config).toContain(`helper = ${JSON.stringify(`!'${wrapper}' auth git-credential`)}`)
+      expect(config).toContain(`helper = ${JSON.stringify(fixtureCredential(dir, wrapper, 'glab'))}`)
       expect(config).toContain('[url "https://gitlab.acme.test/"]')
       expect(config).toContain('insteadOf = git@gitlab.acme.test:')
       expect(gitCredentialScope(deployment)).toBe('https://gitlab.acme.test')
       expect(gitCredentialScope(testDeployment())).toBe('https://github.com')
-      const custom = gitlabDeployment({ stateDir: dir, gitlab: { ...gitlabDeployment().gitlab!, baseUrl: 'http://10.0.0.10:90',
+      const custom = gitlabDeployment({ stateDir: dir, gitlab: { ...gitlabDeployment().gitlab!, baseUrl: 'http://10.0.0.10:90', cli: wrapper,
         host: '10.0.0.10:90', caCert: '/etc/ssl/internal-ca.pem' } })
       await writeEnvironment(custom, [])
-      const customShim = readFileSync(join(workerBin(dir), 'glab'), 'utf8')
+      const customShim = readFileSync(join(workerBin(dir), exeName('glab')), 'utf8')
+      if (!windows) {
       expect(customShim).toContain("GITLAB_HOST='10.0.0.10'")
       expect(customShim).toContain("GITLAB_API_HOST='10.0.0.10:90'")
       expect(customShim).toContain("GLAB_API_PROTOCOL='http'")
       expect(customShim).toContain("GLAB_CA_CERT='/etc/ssl/internal-ca.pem'")
       expect(customShim).toContain("SSL_CERT_FILE='/etc/ssl/internal-ca.pem'")
+      } else {
+        const values = execFileSync(join(workerBin(dir), 'glab.exe'), ['GITLAB_HOST', 'GITLAB_API_HOST', 'GLAB_API_PROTOCOL', 'GLAB_CA_CERT', 'SSL_CERT_FILE'], { encoding: 'utf8' })
+        expect(values.trim().split(/\r?\n/)).toEqual(['10.0.0.10', '10.0.0.10:90', 'http', '/etc/ssl/internal-ca.pem', '/etc/ssl/internal-ca.pem'])
+      }
       expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('[credential "http://10.0.0.10:90"]')
     } finally { rmSync(dir, { recursive: true, force: true }) }
-  })
+  }, 60000)
 })

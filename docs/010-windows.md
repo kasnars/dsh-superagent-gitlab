@@ -18,7 +18,7 @@ dsh superagent --from-default-profile web --dump-config > $null
 dsh plugin --profile superagent add "link:$($PWD.Path)"
 ```
 
-Configure the same profile patch and GitLab Source as in [deployment](006-deployment.md) and [GitLab](009-gitlab.md). Use absolute drive or UNC paths, with forward slashes or single-quoted YAML strings. Set `stateDir` to a dedicated Windows directory, not the old Unix state directory.
+Configure the same profile patch and GitLab Source as in [deployment](006-deployment.md) and [GitLab](009-gitlab.md). Use absolute drive or UNC paths, with forward slashes or single-quoted YAML strings. Set `stateDir` to a dedicated Windows directory, not the old Unix state directory. Use a directory under the dedicated user’s profile with private inherited Windows ACLs; POSIX chmod modes do not enforce access control on Windows. The Execution ticket directory accepts both drive-qualified and UNC paths.
 
 ## Separate bot configuration
 
@@ -68,4 +68,4 @@ exit $LASTEXITCODE
 
 ## Verification before enabling real GitLab
 
-Run `pnpm typecheck`, `pnpm exec vitest run tests/windows.spec.ts`, and `pnpm build`. The Windows suite uses native executables, mocked API responses, spaces in paths, a local fake service, and no GitLab account. The existing Unix fixture suites require POSIX programs; Linux regression tests remain separate. Then verify a throwaway project end to end: setup identity, issue polling, worktree preparation, commit/push/MR and restart. A passing build or mocked test is not proof of live GitLab connectivity or DSH worker compatibility.
+Run `pnpm check` for type checking, the full test suite, and the build. Native Windows cases use real executables, mocked API responses, spaces in paths, a local fake service, and no GitLab account. Platform-specific POSIX shell/tmux and permission-mode cases run only on POSIX; native Windows equivalents exercise the Windows execution paths. Then verify a throwaway project end to end: setup identity, issue polling, worktree preparation, commit/push/MR and restart. A passing build or mocked test is not proof of live GitLab connectivity or DSH worker compatibility.

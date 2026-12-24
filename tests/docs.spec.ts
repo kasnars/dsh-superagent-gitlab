@@ -19,7 +19,7 @@ const files = (directory: string): string[] => readdirSync(join(ROOT, directory)
  * Bare filenames inherit the directory of the preceding path in the same cell.
  */
 function listed(heading: string): string[] {
-  const lines = read('docs/007-architecture.md').split('\n')
+  const lines = read('docs/007-architecture.md').replaceAll('\r\n', '\n').split('\n')
   const start = lines.indexOf(`## ${heading}`)
   const end = lines.findIndex((line, index) => index > start && line.startsWith('## '))
   // The first two rows are the header and its separator.
@@ -28,7 +28,7 @@ function listed(heading: string): string[] {
     let directory = ''
     return [...row.split('|')[1]!.matchAll(/`([^`]+)`/g)].map(([, name]) => {
       if (!name!.includes('/')) return posix.join(directory, name!)
-      directory = dirname(name!)
+      directory = posix.dirname(name!)
       return name!
     })
   })

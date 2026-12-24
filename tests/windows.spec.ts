@@ -1,3 +1,4 @@
+import { ExecutorConfigSchema } from '../src/policy.ts'
 import { createServer } from 'node:net'
 import { execFile } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -27,6 +28,17 @@ it('encodes native PowerShell prepare without losing quotes and leaves POSIX beh
   expect(argv.slice(0, -1)).toEqual(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand'])
   expect(Buffer.from(argv.at(-1)!, 'base64').toString('utf16le')).toBe(command)
   expect(prepareArgv(command, 'linux')).toEqual(['sh', '-c', command])
+})
+it('accepts absolute Windows and POSIX execution roots but refuses relative paths', () => {
+  for (const directory of ['C:/work tree', 'D:\\work', '\\\\server\\share\\work', '/srv/work', '']) {
+    expect(ExecutorConfigSchema.parse({ directory }).directory).toBe(directory)
+  }
+  for (const directory of ['relative', 'C:relative', '..\\work', '~\\work']) {
+    expect(() => ExecutorConfigSchema.parse({ directory })).toThrow('An absolute path')
+  }
+  for (const name of ['GH.EXE', 'git.exe', 'glab.com', 'LARK-CLI']) {
+    expect(() => ExecutorConfigSchema.parse({ blockedCommands: [name] })).toThrow('cannot be blocked')
+  }
 })
 describe.skipIf(process.platform !== 'win32')('native Windows', () => {
   it('resolves a native executable by command name, including in quoted paths', () => {
